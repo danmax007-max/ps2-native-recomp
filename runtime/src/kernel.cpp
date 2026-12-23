@@ -144,6 +144,7 @@ std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
 std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
 std::uint64_t g_pace_sectors = 0;  // the disc sectors read at the last refresh
+std::atomic<std::uint64_t> g_fmv_hold_until{0};
 int g_pace_held = 0;  // threads in kWaitPace (a hint for on_vblank_start, counted again there)
 // The copy sign's hold: which thread ran the most lately (for a sign that comes while no thread runs), the refresh
 // whose vertical blank the kernel has seen (a sign in a later refresh comes from the vertical blank's own work: VU1's drawing handed on
@@ -801,9 +802,10 @@ void on_vblank_start() {
     g_pace_vblank = frame_count();
     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    if (g_pace_set.on() || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
+    if (g_pace_set.on() || g_options.fps_60_mode || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
         const std::uint64_t decoded = ipu::decode_commands();
         if (decoded != g_pace_decoded) {
+            g_fmv_hold_until.store(frame_count() + pace::kFilmRefreshes, std::memory_order_relaxed);
             if (g_pace_set.on()) g_pace.decoder(frame_count());
             if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
                                          static_cast<unsigned long long>(decoded - g_pace_decoded));
@@ -1741,7 +1743,17 @@ void state(ps2::state::Stream &s) {
         g_pace_vblank = frame_count();
         g_pace_held = 0;
         for (const auto &[id, t] : g_threads) g_pace_held += t.wait == kWaitPace;
+        g_pace_decoded = ipu::decode_commands();
+        g_fmv_hold_until.store(0, std::memory_order_relaxed);
     }
+}
+
+}
+
+namespace ps2 {
+
+bool is_60fps_active() {
+    return g_options.fps_60_mode && frame_count() >= kernel::g_fmv_hold_until.load(std::memory_order_relaxed);
 }
 
 }

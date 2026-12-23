@@ -66,6 +66,9 @@ namespace ps2 {
 
 Cpu g_cpu;
 Options g_options;
+std::atomic<bool> g_opening_fmv_reading{false};
+std::atomic<bool> g_opening_fmv_active{false};
+std::atomic<std::uint64_t> g_frontend_menu_ms{0};
 
 bool frame_capture_requested(std::uint64_t frame) {
     if (g_options.frame_every && frame % g_options.frame_every == 0) return true;
@@ -607,6 +610,8 @@ bool preempt(Cpu &c) {
     return halted() || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind();
 }
 
+std::atomic<bool> g_soft_reset{false};
+
 void halt(const std::string &reason) {
     if (snapshot::speculating()) {
         g_prediction_done = true;
@@ -616,6 +621,11 @@ void halt(const std::string &reason) {
     g_halted = true;
     g_halt_reason = reason;
 }
+
+void request_soft_reset() {
+    g_soft_reset.store(true, std::memory_order_release);
+}
+bool soft_reset_requested() { return g_soft_reset.load(std::memory_order_acquire); }
 
 bool halted() { return g_halted || (snapshot::speculating() && g_prediction_done); }
 namespace vu {
@@ -840,6 +850,7 @@ bool replay_active() { return false; }
 int replay_status() { return 0; }
 void record_begin_run() {}
 void quick_request(QuickKey) {}
+void quick_request_slot(QuickKey, int) {}
 bool quick_notice(QuickNotice &) { return false; }
 void quick_watchdog() {}
 std::string quick_folder(const char *) { return {}; }

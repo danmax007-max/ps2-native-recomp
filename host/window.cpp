@@ -47,7 +47,10 @@
 #undef InputFocus
 #ifdef __APPLE__
 #include <SDL_metal.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include "AppMenu.hpp"
+#include "SpatialAudio.hpp"
 #endif
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -114,6 +117,13 @@ SDL_Texture *g_texture = nullptr;
 std::atomic<SDL_AudioDeviceID> g_audio{0};  // opened and closed on the window's thread, looked at by the emulation's (pace)
 ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emulation thread, played (and stretched) by the device thread, host/stretch.hpp
 ps2sound::Gain g_gain;  // the player's volume and mute, the last step before the device (host/sound_out.hpp)
+std::atomic<bool> g_mute_ps2_audio{false};
+std::string g_opening_4k_mp4_path;
+std::string g_frontend_bgm_path;
+bool audio_output_active();
+bool start_audio_output();
+void stop_audio_output();
+void queue_audio(const std::int16_t *samples, std::size_t frames);
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2; with
 // PS2_MULTITAP=1 the first four controllers fill the first port's four multitap slots
 SDL_GameController *g_pads[4] = {};
@@ -253,10 +263,13 @@ bool attach_gpu() {
     switch (info.subsystem) {
 #if defined(__APPLE__) && defined(SDL_VIDEO_DRIVER_COCOA)
     case SDL_SYSWM_COCOA:
+        setenv("MTL_HUD_ENABLED", "1", 1);
+        ps2::appmenu::set_metal_hud(nullptr, info.info.cocoa.window, ps2::g_options.metal_hud);
         g_metal_view = SDL_Metal_CreateView(g_window);
         if (!g_metal_view) return false;
         target.kind = ps2::WindowTarget::Metal;
         target.surface = SDL_Metal_GetLayer(g_metal_view);
+        ps2::appmenu::set_metal_hud(target.surface, info.info.cocoa.window, ps2::g_options.metal_hud);
         break;
 #endif
 #if defined(SDL_VIDEO_DRIVER_X11)
@@ -668,12 +681,76 @@ void play_pad_script() {
 
 // --- the key file and the key card ---
 
+// a mouse that moves the pointer over the game without ever capturing/locking relative mode
 void apply_mouse_mode() {
     // a mouse that pushes a stick needs the pointer locked in the window, else it runs into the window's edge ("Controller" mode has no mouse)
     const bool want = g_window && g_keys.mouse_stick != 0 && g_keys.input_mode == keymap::InputMode::KeyboardMouse && !g_menu.is_open() && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
     if ((SDL_GetRelativeMouseMode() == SDL_TRUE) != want) SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
     g_mouse_sum_x = g_mouse_sum_y = 0;
     g_mouse_vx = g_mouse_vy = 0.0;
+}
+
+constexpr Uint32 kCursorIdleHideMs = 2000;
+constexpr int kTopMenuHoverPx = 48;
+Uint32 g_last_mouse_activity_ticks = 0;
+bool g_cursor_visible = true;
+#ifdef __APPLE__
+void *g_cocoa_window = nullptr;
+#endif
+
+bool is_window_fullscreen() {
+    if (!g_window) return false;
+#ifdef __APPLE__
+    if (g_cocoa_window && ps2::appmenu::is_fullscreen(g_cocoa_window)) return true;
+#endif
+    return (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
+}
+
+#ifdef __APPLE__
+ps2::appmenu::State current_appmenu_state(bool fullscreen_override = false, bool use_override = false) {
+    const std::string mc_dir = ps2::g_options.memcard_path.empty()
+                                   ? ps2::quick_folder("memcards")
+                                   : ps2::os::utf8(ps2::os::path(ps2::g_options.memcard_path).parent_path());
+    return {use_override ? fullscreen_override : is_window_fullscreen(),
+            ps2::g_options.widescreen,
+            ps2::g_options.hd_font,
+            ps2::g_options.proportional_kerning,
+            ps2::g_options.hd_ui_smooth,
+            ps2::g_options.true_color_24bit,
+            ps2::g_options.hd_3d_smooth,
+            ps2::g_options.hd_ai_textures,
+            ps2::g_options.hd_ai_environments,
+            ps2::g_options.hd_ai_portraits,
+            ps2::g_options.hd_ai_vfx,
+            ps2::g_options.chris_royal_armor,
+            ps2::g_options.fps_60_mode,
+            ps2::g_options.metal_hud,
+            ps2::g_options.hd_4k_fmv,
+            ps2::g_options.spatial_audio,
+            ps2::g_options.frontend_menu_bgm,
+            static_cast<int>(ps2::video_scale()),
+            mc_dir};
+}
+
+void sync_apple_menu() {
+    ps2::appmenu::sync(current_appmenu_state());
+}
+#endif
+
+void set_cursor_visible(bool visible) {
+    const bool sdl_visible = SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE;
+    if (g_cursor_visible != visible || sdl_visible != visible) {
+        SDL_ShowCursor(visible ? SDL_ENABLE : SDL_DISABLE);
+        g_cursor_visible = visible;
+#ifdef __APPLE__
+        if (visible) ps2::appmenu::set_cursor_visible(true);
+#endif
+    }
+}
+
+void note_mouse_activity() {
+    g_last_mouse_activity_ticks = SDL_GetTicks();
+    set_cursor_visible(true);
 }
 
 void remember_keys_time() {
@@ -772,10 +849,34 @@ Uint32 g_focus_gained_ticks = 0;  // when the window last got the keyboard focus
 
 void close_menu_if_open(const char *why);
 
+void update_cursor_idle() {
+    if (!g_window) return;
+    bool force_visible = g_menu.is_open() || g_card.state.load(std::memory_order_acquire) != 0;
+#ifdef __APPLE__
+    bool cocoa_moved = false;
+    const bool near_top_cocoa = ps2::appmenu::cursor_near_top(g_cocoa_window, static_cast<double>(kTopMenuHoverPx), &cocoa_moved);
+    if (cocoa_moved) g_last_mouse_activity_ticks = SDL_GetTicks();
+    if (near_top_cocoa || ps2::appmenu::is_menu_tracking()) force_visible = true;
+#endif
+    int mx = 0, my = 0;
+    SDL_GetMouseState(&mx, &my);
+    const bool mouse_in_window = (SDL_GetMouseFocus() == g_window);
+    const bool fullscreen = is_window_fullscreen();
+    if (mouse_in_window && my >= 0 && my <= kTopMenuHoverPx) force_visible = true;
+    if (!mouse_in_window && !fullscreen) force_visible = true;
+    if (force_visible) {
+        set_cursor_visible(true);
+        return;
+    }
+    const Uint32 elapsed = SDL_GetTicks() - g_last_mouse_activity_ticks;
+    set_cursor_visible(elapsed < kCursorIdleHideMs);
+}
+
 // what happens after the box: the cursor back, the mouse mode again, the button that was chosen
 void key_card_answer(int chosen) {
-    SDL_ShowCursor(g_menu.is_open() ? SDL_ENABLE : SDL_DISABLE);
     apply_mouse_mode();
+    note_mouse_activity();
+    update_cursor_idle();
     if (chosen == kCardSave || chosen == kCardLoad) {
         close_menu_if_open("a button of the key card");  // the card was opened from the menu, which still holds the game
         g_note_wanted = true;
@@ -1123,8 +1224,18 @@ void cycle_look(int step = 1) {
 // --- the quick menu ---
 
 void toggle_fullscreen() {
+#ifdef __APPLE__
+    const bool full = is_window_fullscreen();
+    if (g_cocoa_window) {
+        ps2::appmenu::toggle_fullscreen(g_cocoa_window);
+    } else {
+        SDL_SetWindowFullscreen(g_window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    }
+    ps2::appmenu::sync(current_appmenu_state(!full, true));
+#else
     const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
     SDL_SetWindowFullscreen(g_window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+#endif
 }
 
 void window_pixels(int &w, int &h) {
@@ -1187,7 +1298,7 @@ void menu_paint(bool show_again = true) {
         v.bilinear = g_keys.bilinear;
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
-        v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+        v.fullscreen = is_window_fullscreen();
         if (g_menu.on_keys_page()) {
             v.input_mode = static_cast<int>(g_keys.input_mode);
             v.input_mode_name = keymap::input_mode_name(g_keys.input_mode);
@@ -1275,7 +1386,7 @@ void open_menu(const char *why) {
     g_menu_hold.store(true, std::memory_order_release);
     g_menu_opened_ticks = SDL_GetTicks();
     SDL_SetRelativeMouseMode(SDL_FALSE);  // the pointer can click the entries
-    SDL_ShowCursor(SDL_ENABLE);
+    note_mouse_activity();
     if (g_notice_text == kStartNotice) {
         g_notice_text.clear();
         refresh_title();
@@ -1290,8 +1401,9 @@ void close_menu(const char *why) {
     g_slow_watch.reset();
     for (bool &blocked : g_block_input) blocked = true;
     menu_paint();  // takes the panel away (shown at once, before the game's next picture)
-    SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
+    g_last_mouse_activity_ticks = SDL_GetTicks();
+    update_cursor_idle();
     std::fprintf(stderr, "[menu] the quick menu closes (%s) after %.1f s; the game goes on\n", why, (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
     g_menu_hold.store(false, std::memory_order_release);
 }
@@ -1568,6 +1680,9 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" +
                    (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+#ifdef __APPLE__
+        sync_apple_menu();
+#endif
         break;
     case Command::tex_pack:
         if (!ps2::tex_pack_loaded()) {
@@ -1951,6 +2066,211 @@ struct EventTimer {
 
 void poll() {
     window_stage("window thread: starting a pass of poll()");
+#ifdef __APPLE__
+    {
+        ps2::appmenu::Action act;
+        const std::string mc_dir = ps2::g_options.memcard_path.empty()
+                                       ? ps2::quick_folder("memcards")
+                                       : ps2::os::utf8(ps2::os::path(ps2::g_options.memcard_path).parent_path());
+        const auto sync_menu = [&] { sync_apple_menu(); };
+        while (ps2::appmenu::pop_action(act)) {
+            switch (act.kind) {
+            case ps2::appmenu::ActionKind::toggle_fullscreen:
+                toggle_fullscreen();
+                break;
+            case ps2::appmenu::ActionKind::toggle_widescreen:
+                ps2::g_options.widescreen = !ps2::g_options.widescreen;
+                set_notice(ps2::g_options.widescreen ? "Aspect Ratio: 16:9 Widescreen" : "Aspect Ratio: 4:3 Original");
+                std::fprintf(stderr, "[menu] aspect ratio switched live to %s\n", ps2::g_options.widescreen ? "16:9" : "4:3");
+                if (g_gpu_present) {
+#ifdef PS2_GPU
+                    ps2::gs::gpu::present_again();
+#endif
+                } else if (g_renderer && g_tex_w > 0) {
+                    SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(g_tex_w),
+                                             static_cast<int>(g_tex_w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
+                }
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_font:
+                ps2::g_options.hd_font = !ps2::g_options.hd_font;
+                set_notice(ps2::g_options.hd_font ? "Font: HD TrueType (CoreText)" : "Font: Original PS2 Bitmap");
+                std::fprintf(stderr, "[menu] font switched live to %s\n", ps2::g_options.hd_font ? "HD TrueType" : "PS2 Bitmap");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_proportional_kerning:
+                ps2::g_options.proportional_kerning = !ps2::g_options.proportional_kerning;
+                set_notice(ps2::g_options.proportional_kerning ? "Kerning: Proportional (CoreText)" : "Kerning: Fixed PS2 Cells");
+                std::fprintf(stderr, "[menu] kerning switched live to %s\n", ps2::g_options.proportional_kerning ? "Proportional" : "Fixed-Cell");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_ui_smooth:
+                ps2::g_options.hd_ui_smooth = !ps2::g_options.hd_ui_smooth;
+                set_notice(ps2::g_options.hd_ui_smooth ? "2D Portraits & UI: Smooth HD" : "2D Portraits & UI: Original PS2");
+                std::fprintf(stderr, "[menu] 2D portrait/UI smoothing switched live to %s\n", ps2::g_options.hd_ui_smooth ? "Smooth HD" : "Original PS2");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_true_color_24bit:
+                ps2::g_options.true_color_24bit = !ps2::g_options.true_color_24bit;
+                set_notice(ps2::g_options.true_color_24bit ? "Color: 24-Bit True Color (No Dither)" : "Color: Original PS2 (16-Bit Dither)");
+                std::fprintf(stderr, "[menu] 24-bit true color switched live to %s\n", ps2::g_options.true_color_24bit ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_3d_smooth:
+                ps2::g_options.hd_3d_smooth = !ps2::g_options.hd_3d_smooth;
+                set_notice(ps2::g_options.hd_3d_smooth ? "3D Models & AA: Smooth HD" : "3D Models & AA: Original PS2");
+                std::fprintf(stderr, "[menu] 3D smoothing & FXAA switched live to %s\n", ps2::g_options.hd_3d_smooth ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_ai_textures:
+                ps2::g_options.hd_ai_textures = !ps2::g_options.hd_ai_textures;
+                set_notice(ps2::g_options.hd_ai_textures ? "4x AI Character & Enemy Textures: ON" : "4x AI Character & Enemy Textures: OFF");
+                std::fprintf(stderr, "[menu] 4x AI Character & Enemy Textures switched live to %s\n", ps2::g_options.hd_ai_textures ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_ai_environments:
+                ps2::g_options.hd_ai_environments = !ps2::g_options.hd_ai_environments;
+                set_notice(ps2::g_options.hd_ai_environments ? "4x AI Environment Textures: ON" : "4x AI Environment Textures: OFF");
+                std::fprintf(stderr, "[menu] 4x AI Environment Textures switched live to %s\n", ps2::g_options.hd_ai_environments ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_ai_portraits:
+                ps2::g_options.hd_ai_portraits = !ps2::g_options.hd_ai_portraits;
+                set_notice(ps2::g_options.hd_ai_portraits ? "4x AI 2D Portraits & Art: ON" : "4x AI 2D Portraits & Art: OFF");
+                std::fprintf(stderr, "[menu] 4x AI 2D Portraits & Art switched live to %s\n", ps2::g_options.hd_ai_portraits ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_ai_vfx:
+                ps2::g_options.hd_ai_vfx = !ps2::g_options.hd_ai_vfx;
+                set_notice(ps2::g_options.hd_ai_vfx ? "4x AI Magic & Battle VFX: ON" : "4x AI Magic & Battle VFX: OFF");
+                std::fprintf(stderr, "[menu] 4x AI Magic & Battle VFX switched live to %s\n", ps2::g_options.hd_ai_vfx ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_chris_royal_armor:
+                ps2::g_options.chris_royal_armor = !ps2::g_options.chris_royal_armor;
+                set_notice(ps2::g_options.chris_royal_armor ? "Chris Royal Armor (4x): ON" : "Chris Royal Armor (4x): OFF");
+                std::fprintf(stderr, "[menu] Chris Royal Armor switched live to %s\n", ps2::g_options.chris_royal_armor ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_fps_60_mode:
+                ps2::g_options.fps_60_mode = !ps2::g_options.fps_60_mode;
+                set_notice(ps2::g_options.fps_60_mode ? "Frame Pacing: 60 FPS Smooth Motion" : "Frame Pacing: 30 FPS Original");
+                std::fprintf(stderr, "[menu] 60 FPS Smooth Motion switched live to %s\n", ps2::g_options.fps_60_mode ? "ON (60 Hz)" : "OFF (30 Hz)");
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_metal_hud:
+                ps2::g_options.metal_hud = !ps2::g_options.metal_hud;
+#ifdef __APPLE__
+                ps2::appmenu::set_metal_hud(g_metal_view ? SDL_Metal_GetLayer(g_metal_view) : nullptr, nullptr, ps2::g_options.metal_hud);
+#endif
+                set_notice(ps2::g_options.metal_hud ? "Metal Performance HUD: ON" : "Metal Performance HUD: OFF");
+                std::fprintf(stderr, "[menu] Metal Performance HUD switched live to %s\n", ps2::g_options.metal_hud ? "ON" : "OFF");
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_hd_4k_fmv:
+                ps2::g_options.hd_4k_fmv = !ps2::g_options.hd_4k_fmv;
+                set_notice(ps2::g_options.hd_4k_fmv ? "4K AI Opening FMV: ON" : "4K AI Opening FMV: OFF");
+                std::fprintf(stderr, "[menu] 4K AI Opening FMV switched live to %s\n", ps2::g_options.hd_4k_fmv ? "ON" : "OFF");
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_spatial_audio:
+                ps2::g_options.spatial_audio = !ps2::g_options.spatial_audio;
+                stop_audio_output();
+                if (start_audio_output()) ps2::set_audio_sink(queue_audio);
+                set_notice(ps2::g_options.spatial_audio ? "Spatial Surround Sound (7.1/5.1): ON" : "Spatial Surround Sound: OFF (2.0 Stereo)");
+                std::fprintf(stderr, "[menu] Spatial Surround Sound switched live to %s\n", ps2::g_options.spatial_audio ? "ON (7.1/5.1)" : "OFF (2.0 Stereo)");
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::toggle_frontend_menu_bgm:
+                ps2::g_options.frontend_menu_bgm = !ps2::g_options.frontend_menu_bgm;
+                if (!ps2::g_options.frontend_menu_bgm) {
+                    ps2::appmenu::frontend_bgm_update(false, g_frontend_bgm_path);
+                }
+                set_notice(ps2::g_options.frontend_menu_bgm ? "Frontend Menu Piano BGM: ON" : "Frontend Menu Piano BGM: OFF");
+                std::fprintf(stderr, "[menu] Frontend Menu Piano BGM switched live to %s\n", ps2::g_options.frontend_menu_bgm ? "ON" : "OFF");
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::set_scale:
+                g_scale_now = g_scale_next = std::clamp(act.value, 1, 4);
+                ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_next));
+                g_keys.scale = g_scale_next;
+                rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, g_scale_next); }, "resolution");
+                set_notice("Resolution Scale: " + std::to_string(g_scale_next) + "x");
+                std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+#ifdef PS2_GPU
+                if (g_gpu_present) ps2::gs::gpu::present_again();
+#endif
+                sync_menu();
+                break;
+            case ps2::appmenu::ActionKind::quick_save:
+                ps2::quick_request(ps2::QuickKey::save);
+                break;
+            case ps2::appmenu::ActionKind::quick_load:
+                ps2::quick_request(ps2::QuickKey::load);
+                break;
+            case ps2::appmenu::ActionKind::save_slot:
+                ps2::quick_request_slot(ps2::QuickKey::save, act.value);
+                break;
+            case ps2::appmenu::ActionKind::load_slot:
+                ps2::quick_request_slot(ps2::QuickKey::load, act.value);
+                break;
+            case ps2::appmenu::ActionKind::soft_reset:
+                std::fprintf(stderr, "[menu] Soft Reset requested\n");
+                ps2::g_opening_fmv_reading.store(false, std::memory_order_relaxed);
+                ps2::g_opening_fmv_active.store(false, std::memory_order_relaxed);
+                ps2::g_frontend_menu_ms.store(0, std::memory_order_relaxed);
+                g_mute_ps2_audio.store(false, std::memory_order_relaxed);
+#ifdef __APPLE__
+                ps2::appmenu::fmv_update(nullptr, false, g_opening_4k_mp4_path);
+                ps2::appmenu::frontend_bgm_update(false, g_frontend_bgm_path);
+#endif
+                ps2::request_soft_reset();
+                ps2::flush_memory_card();
+                ps2::halt("soft reset");
+                close_menu_if_open("Soft Reset");
+                break;
+            case ps2::appmenu::ActionKind::open_memcard_folder:
+                ps2::appmenu::open_folder_in_finder(mc_dir);
+                break;
+            case ps2::appmenu::ActionKind::none:
+                break;
+            }
+        }
+    }
+#endif
     if (!g_script.empty()) play_pad_script();
     ps2::quick_watchdog();
     take_key_card_answer();
@@ -1958,6 +2278,9 @@ void poll() {
     while (timed_poll_event(e)) {
         window_stage("handling a window event");
         const EventTimer event_timer{e.type};
+        if (e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEWHEEL) {
+            note_mouse_activity();
+        }
         if (e.type == SDL_QUIT) {
             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
             ps2::halt("window closed");
@@ -1980,17 +2303,24 @@ void poll() {
             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
         }
-        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
-            int w = 0, h = 0;
-            SDL_GetWindowSizeInPixels(g_window, &w, &h);
-            ps2::resize_window(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
+        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            if (g_gpu_present) {
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(g_window, &w, &h);
+                ps2::resize_window(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
+            }
+#ifdef __APPLE__
+            sync_apple_menu();
+#endif
         }
         if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_EXPOSED) && g_overlay_on)
             menu_paint();  // the panel for the new size
-        if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
+        if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST || e.window.event == SDL_WINDOWEVENT_LEAVE)) {
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 g_focus_gained_ticks = SDL_GetTicks();
                 reload_keys_if_changed();
+            } else {
+                set_cursor_visible(true);
             }
             apply_mouse_mode();
         }
@@ -2023,12 +2353,32 @@ void poll() {
             menu_paint(true);
         }
     }
+    update_cursor_idle();
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
     g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
     if (g_menu_redraw) menu_show_again();
+#ifdef __APPLE__
+    {
+        const bool want_hd_fmv = ps2::g_options.hd_4k_fmv && ps2::g_opening_fmv_active.load(std::memory_order_relaxed) && !g_opening_4k_mp4_path.empty();
+        g_mute_ps2_audio.store(want_hd_fmv, std::memory_order_relaxed);
+        ps2::appmenu::fmv_update(nullptr, want_hd_fmv, g_opening_4k_mp4_path);
+
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        const std::uint64_t last_menu_ms = ps2::g_frontend_menu_ms.load(std::memory_order_relaxed);
+        const bool on_frontend_menu = (last_menu_ms > 0) && (now_ms >= last_menu_ms) && ((now_ms - last_menu_ms) < 350ull);
+        const bool want_frontend_bgm = ps2::g_options.frontend_menu_bgm &&
+                                       !want_hd_fmv &&
+                                       !ps2::g_opening_fmv_active.load(std::memory_order_relaxed) &&
+                                       !g_frontend_bgm_path.empty() &&
+                                       on_frontend_menu;
+        ps2::appmenu::frontend_bgm_update(want_frontend_bgm, g_frontend_bgm_path);
+    }
+#endif
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");
 }
@@ -2110,7 +2460,7 @@ void wait_until(std::uint64_t target) {
 void pace() {
     if (no_limit()) return;
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
-    if (g_audio && !audio_paced() && !stuck) {
+    if (audio_output_active() && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
         const double started = audio_seconds();
         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
@@ -2136,7 +2486,7 @@ void pace() {
         }
         return;
     }
-    if (g_audio && !(stuck && g_pipe->full())) {
+    if (audio_output_active() && !(stuck && g_pipe->full())) {
         // The audio device clock paces emulation: wait while more than ~80 ms of sound is waiting. The pipe times the game between
         // the frames (how much it slows down decides how much the sound is stretched) and does not count this wait as slowness.
         g_pipe->frame(audio_seconds());
@@ -2483,6 +2833,78 @@ void audio_callback(void *, Uint8 *stream, int length) {
     }
     ps2::crash::test_poll(ps2::crash::Thread::Sound);
     g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), finish_block);
+    if (g_mute_ps2_audio.load(std::memory_order_relaxed)) {
+        std::memset(stream, 0, static_cast<std::size_t>(length));
+    }
+}
+
+#ifdef __APPLE__
+void render_stereo_for_spatial(std::int16_t *stereo_out, std::size_t frames) {
+    static thread_local bool named = false;
+    if (!named) {
+        named = true;
+        ps2::crash::enter_thread(ps2::crash::Thread::Sound);
+    }
+    ps2::crash::test_poll(ps2::crash::Thread::Sound);
+    g_pipe->render(stereo_out, frames, audio_seconds(), finish_block);
+    if (g_mute_ps2_audio.load(std::memory_order_relaxed)) {
+        std::memset(stereo_out, 0, frames * 2 * sizeof(std::int16_t));
+    }
+}
+#endif
+
+bool audio_output_active() {
+#ifdef __APPLE__
+    if (ps2::spatial_audio::is_running()) return true;
+#endif
+    return g_audio != 0;
+}
+
+bool start_audio_output() {
+    if (!g_pipe) return false;
+#ifdef __APPLE__
+    if (ps2::g_options.spatial_audio) {
+        ps2::spatial_audio::StartInfo info{};
+        if (ps2::spatial_audio::start(render_stereo_for_spatial, &info)) {
+            std::fprintf(stderr, "[audio] AirPods Max 2 Spatial Surround active: 48000 Hz float32 %s (Pro Logic II + Haas + 85Hz LR4 LFE)\n",
+                         info.layout_name);
+            return true;
+        }
+        std::fprintf(stderr, "[audio] CoreAudio spatial surround unavailable, falling back to SDL2 2.0 stereo\n");
+    }
+#endif
+    SDL_AudioSpec want{}, have{};
+    want.freq = 48000;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = audio_callback;
+    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (g_audio) {
+        // SDL converts the 48000 Hz stereo queue to whatever the device itself runs at
+        SDL_AudioSpec device{};
+        char *name = nullptr;
+        if (SDL_GetDefaultAudioInfo(&name, &device, 0) == 0)
+            std::fprintf(stderr, "[audio] sound device %s (%s): %d Hz, %d channels; the game's sound is 48000 Hz stereo\n", name ? name : "?",
+                         SDL_GetCurrentAudioDriver(), device.freq, device.channels);
+        SDL_free(name);
+        SDL_PauseAudioDevice(g_audio, 0);
+        return true;
+    }
+    std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
+    return false;
+}
+
+void stop_audio_output() {
+#ifdef __APPLE__
+    if (ps2::spatial_audio::is_running()) {
+        ps2::spatial_audio::stop();
+    }
+#endif
+    if (g_audio) {
+        SDL_CloseAudioDevice(g_audio);  // the device thread stops here
+        g_audio = 0;
+    }
 }
 
 void write_audio_dumps() {
@@ -2517,8 +2939,8 @@ void note_audio() {
 // at the end of a window run: how much sound the game made, how it was played, and how much silence there was
 void finish_audio() {
     ps2host::mic_stop();
-    if (g_sound_played && g_pipe) {
-        if (const SDL_AudioDeviceID id = g_audio.exchange(0)) SDL_CloseAudioDevice(id);  // the device thread stops here
+    if (audio_output_active() && g_pipe) {
+        stop_audio_output();  // the device thread stops here
         write_audio_dumps();
         const ps2sound::PipeStats s = g_pipe->stats();
         const double wall = s.first >= 0.0 ? s.last - s.first : 0.0;
@@ -2565,6 +2987,9 @@ bool open_window(bool fullscreen) {
     g_beep_on = no_beep.empty() || no_beep == "0";
     g_pad_log = !pad_log.empty() && pad_log != "0";
     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __APPLE__
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
@@ -2622,9 +3047,11 @@ bool open_window(bool fullscreen) {
     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
     g_sharp_now = ps2::os::env("PS2_SHARP_2D").empty() ? 1 : std::clamp(std::atoi(ps2::os::env("PS2_SHARP_2D").c_str()), 0, 2);
     g_sharp_next = g_sharp_locked ? g_sharp_now : (g_keys.sharp_2d >= 0 ? g_keys.sharp_2d : g_sharp_now);
-    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+#else
+    if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
     const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";  // for tests while somebody works on the PC: the window is never shown
     if (hidden) flags |= SDL_WINDOW_HIDDEN;
@@ -2639,6 +3066,20 @@ bool open_window(bool fullscreen) {
         SDL_ShowWindow(g_window);
         SDL_RaiseWindow(g_window);
     }
+    SDL_ShowWindow(g_window);
+    SDL_RaiseWindow(g_window);
+#ifdef __APPLE__
+    {
+        SDL_SysWMinfo wm_info;
+        SDL_VERSION(&wm_info.version);
+        if (SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_COCOA) {
+            g_cocoa_window = wm_info.info.cocoa.window;
+            ps2::appmenu::configure_window(g_cocoa_window);
+        }
+        ps2::appmenu::install(current_appmenu_state(fullscreen, true));
+        if (fullscreen) toggle_fullscreen();
+    }
+#endif
 #ifdef _WIN32
     SDL_SysWMinfo wm_info;
     SDL_VERSION(&wm_info.version);
@@ -2660,18 +3101,9 @@ bool open_window(bool fullscreen) {
     const char *named = SDL_getenv("SDL_AUDIO_DEVICE_NAME");  // SDL's own switch: which device "the default" is
     g_device_locked = named && *named;
     g_gain.start(wanted_gain());
-    choose_sound_device();
     if (g_keys.volume != 100 || g_keys.mute || g_keys.mute_background)
         std::fprintf(stderr, "[audio] volume %d%%%s%s (%s)\n", g_keys.volume, g_keys.mute ? ", muted" : "", g_keys.mute_background ? ", muted in the background" : "", g_keys_path.c_str());
-    if (g_audio) {
-        SDL_AudioSpec device{};
-        char *name = nullptr;
-        if (!g_sound_open.empty())
-            std::fprintf(stderr, "[audio] sound device %s (%s), from %s; the game's sound is 48000 Hz stereo\n", g_sound_open.c_str(), SDL_GetCurrentAudioDriver(), g_keys_path.c_str());
-        else if (SDL_GetDefaultAudioInfo(&name, &device, 0) == 0)
-            std::fprintf(stderr, "[audio] sound device %s (%s): %d Hz, %d channels; the game's sound is 48000 Hz stereo\n", name ? name : "?",
-                         SDL_GetCurrentAudioDriver(), device.freq, device.channels);
-        SDL_free(name);
+    if (start_audio_output()) {
         const std::string dump = ps2::os::env("PS2_AUDIO_DUMP");
         if (!dump.empty() && g_dump.open(dump)) {
             g_pipe->device_tap.on = true;
@@ -2684,7 +3116,7 @@ bool open_window(bool fullscreen) {
         }
         std::fprintf(stderr, "[audio] %s\n", config.stretch ? "when the game runs slower than real time its sound is played slower, with the same pitch (PS2_AUDIO_STRETCH=0 switches that off)"
                                                           : "stretching is off: the sound is played as it comes, with silence where the game was too slow");
-        SDL_PauseAudioDevice(g_audio, 0);
+        ps2::set_audio_sink(queue_audio);
     }
     // Also without a device: one can come later (plugged in, chosen in the menu). Until then the pipe drops what it cannot hold.
     if (g_audio || ps2::os::env("PS2_DUMP_AUDIO").empty()) ps2::set_audio_sink(queue_audio);
@@ -2692,13 +3124,33 @@ bool open_window(bool fullscreen) {
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     match_port1_controller();
-    SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
+    note_mouse_activity();
     g_notice_text = kStartNotice;
     std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
                  g_keys.inputs[keymap::Menu].empty() ? "" : (" or " + keymap::input_name(g_keys.inputs[keymap::Menu][0])).c_str());
     g_notice_until = SDL_GetTicks() + 30000;
     refresh_title();
     apply_mouse_mode();
+#ifdef __APPLE__
+    {
+        if (char *base = SDL_GetBasePath()) {
+            const std::filesystem::path bp(base);
+            SDL_free(base);
+            const std::filesystem::path p1 = bp / "hd_fmv" / "opening_4k.mp4";
+            if (std::filesystem::exists(p1)) g_opening_4k_mp4_path = p1.string();
+            const std::filesystem::path b1 = bp / "frontend_bgm.m4a";
+            if (std::filesystem::exists(b1)) g_frontend_bgm_path = b1.string();
+        }
+        if (g_opening_4k_mp4_path.empty()) {
+            const std::filesystem::path p2 = std::filesystem::current_path() / "hd_fmv" / "opening_4k.mp4";
+            if (std::filesystem::exists(p2)) g_opening_4k_mp4_path = p2.string();
+        }
+        if (g_frontend_bgm_path.empty()) {
+            const std::filesystem::path b2 = std::filesystem::current_path() / "frontend_bgm.m4a";
+            if (std::filesystem::exists(b2)) g_frontend_bgm_path = b2.string();
+        }
+    }
+#endif
     return true;
 }
 
@@ -2917,5 +3369,14 @@ int run_window(const std::function<int()> &emulate) {
     if (g_card.state.load() == 0) SDL_Quit();  // a key card still open is on a thread inside SDL: the program ends without taking SDL down under it
     if (ps2::g_options.on_exit) ps2::g_options.on_exit();  // the host's log copy hands over the last lines before the process ends
     std::fflush(nullptr);
+#ifdef __APPLE__
+    if (ps2::soft_reset_requested()) {
+        char exe_path[4096];
+        std::uint32_t sz = sizeof(exe_path);
+        if (_NSGetExecutablePath(exe_path, &sz) == 0) {
+            execl(exe_path, exe_path, nullptr);
+        }
+    }
+#endif
     std::_Exit(result);
 }
