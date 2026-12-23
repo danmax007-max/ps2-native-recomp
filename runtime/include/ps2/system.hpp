@@ -2,6 +2,7 @@
 
 #include "cpu.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -15,6 +16,9 @@ inline constexpr std::uint32_t kHandlerReturn = 0x00001000u;
 inline constexpr std::uint32_t kIdle = 0x00001010u;
 
 extern Cpu g_cpu;
+extern std::atomic<bool> g_opening_fmv_reading;
+extern std::atomic<bool> g_opening_fmv_active;
+extern std::atomic<std::uint64_t> g_frontend_menu_ms;
 
 struct Press {
     std::uint64_t frame;
@@ -43,6 +47,21 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    bool hd_font = true;
+    bool proportional_kerning = true;
+    bool hd_ui_smooth = true;
+    bool true_color_24bit = true;
+    bool hd_3d_smooth = true;
+    bool hd_ai_textures = true;
+    bool hd_ai_environments = true;
+    bool hd_ai_portraits = true;
+    bool hd_ai_vfx = true;
+    bool chris_royal_armor = true;
+    bool fps_60_mode = true;
+    bool metal_hud = false;
+    bool hd_4k_fmv = true;
+    bool spatial_audio = true;
+    bool frontend_menu_bgm = false;
     unsigned language = 0;  // --language: the console's language the game reads (1 English ... 7 Portuguese); 0 leaves PS2_LANGUAGE in charge
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
@@ -126,6 +145,7 @@ bool load_state(const std::uint8_t *data, std::size_t size);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();
+bool is_60fps_active();
 
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 
@@ -190,6 +210,11 @@ int save_memory_card_after_crash(const char **where);
 enum class QuickKey { save, load, report };
 // Asks for it; any thread may call this. The emulation does the work at the next frame boundary.
 void quick_request(QuickKey key);
+// Numbered quick-save/load slot (1..5), or 0 for default F5/F8 behavior.
+void quick_request_slot(QuickKey key, int slot);
+// Request a clean Soft Reset of the application.
+void request_soft_reset();
+bool soft_reset_requested();
 // What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble. Returns the newest message
 // that was not taken yet.
 struct QuickNotice {
@@ -215,5 +240,11 @@ bool replay_active();
 int replay_status();
 // A recording of this run from its start (after --load-state, else from power-on); main calls it once before run().
 void record_begin_run();
+
+namespace hd_font {
+void ee_clear(std::uint32_t buf_ptr, std::uint16_t tx, std::uint16_t ty, std::uint16_t tw, std::uint16_t th);
+void ee_blit(std::uint32_t buf_ptr, std::uint16_t tx, std::uint16_t ty, std::uint16_t tw, std::uint16_t th,
+             std::uint16_t sjis, std::uint8_t size_idx, std::uint32_t fg_rgba, std::uint32_t edge_rgba);
+}  // namespace hd_font
 
 }

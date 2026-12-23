@@ -1,4 +1,5 @@
 #include "gpu.hpp"
+#include "hd_font.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
 #include "setup.hpp"
@@ -37,6 +38,13 @@
 #ifdef __linux__
 #include <pthread.h>
 #endif
+#ifdef __APPLE__
+#include <compression.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "trusted.hpp"
 #include "hwcache.hpp"
@@ -63,12 +71,14 @@ constexpr std::uint32_t kPrimWords = 28;
 static_assert(kPrimWords == tiles::kPrimWords, "the tile lists (tiles.cpp) read the shape records");
 // word 1 of a shape: its kind (0 triangle, 1 sprite, 2 line, 3 point) in the low byte, and kUpscaledSource when its texture is an
 // upscaled picture the GS drew (gs.wgsl reads both)
-constexpr std::uint32_t kKindMask = 0xFFu, kUpscaledSource = 0x100u;
+constexpr std::uint32_t kKindMask = 0xFFu, kUpscaledSource = 0x100u, kUiSmooth = 0x200u, kSmooth3D = 0x400u;
 static_assert(kKindMask == tiles::kKindMask, "the tile lists (tiles.cpp) read the shape records");
 constexpr std::uint32_t kSetupWords = 40;  // 25 fields, then the texture, frame and depth formats as the shader needs them (fmt_words)
 constexpr std::uint32_t kMipWords = 8;     // the mipmap words of a setup, in a table beside the setups (Batch::mips, make_mip)
 constexpr std::uint32_t kDecodedWords = 4u << 20;
-constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // allocated in g_decoded only when PS2_TEX_OVERRIDES is enabled
+constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // base override arena when PS2_TEX_OVERRIDES or characters_4x.pack is active
+std::uint64_t g_max_storage_bytes = 128ull << 20;
+std::uint32_t g_override_capacity_words = 0;
 constexpr std::uint32_t kDecodePrims = 64;
 
 
@@ -80,6 +90,9 @@ std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_
 WGPUInstance g_instance = nullptr;
 WGPUAdapter g_adapter = nullptr;
 WGPUSurface g_surface = nullptr;
+void *g_metal_layer_ptr = nullptr;
+bool g_metal_hud_first_present_done = false;
+extern "C" void ps2_apply_metal_hud(void *metal_layer, bool enabled);
 WGPUTextureFormat g_surface_format = WGPUTextureFormat_Undefined;
 WGPUPresentMode g_present_mode = WGPUPresentMode_Fifo;
 std::uint32_t g_frame_latency = 0;  // pictures the swap chain may keep in flight; 0 = the library's default (2)
@@ -120,7 +133,7 @@ bool g_query_pending = false, g_query_ready = false;
 std::uint64_t g_measured_ns = 0, g_measured = 0, g_total_passes = 0;
 WGPUDevice g_device = nullptr;
 WGPUQueue g_queue = nullptr;
-WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nullptr, g_clut = nullptr, g_scratch = nullptr, g_readback = nullptr, g_decoded = nullptr;
+WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nullptr, g_clut = nullptr, g_scratch = nullptr, g_readback = nullptr, g_decoded = nullptr, g_hd_color = nullptr;
 std::uint32_t g_decoded_used = 0;
 bool g_rendered[512] = {};
 bool g_decode = true;
@@ -496,6 +509,7 @@ struct Batch {
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
+    std::uint64_t dimx = 0x6071243571603524ull;
     bool zte = false, zwrite = false;
     int route = 0;  // 1 when the card path draws this batch, else the painter
     std::uint32_t texflushes = 0;
@@ -1386,6 +1400,73 @@ std::string g_tex_dump_dir;
 std::unordered_set<std::uint64_t> g_dumped_tex_keys;
 std::vector<std::array<std::uint32_t, kClutEntries>> g_dump_clut;
 
+struct AiPackHeader {
+    char magic[8];
+    std::uint32_t version;
+    std::uint32_t flags;
+    std::uint32_t count;
+    std::uint32_t reserved;
+    std::uint64_t index_offset;
+};
+
+struct AiPackEntry {
+    std::uint64_t hash;
+    std::uint16_t orig_w;
+    std::uint16_t orig_h;
+    std::uint16_t hd_w;
+    std::uint16_t hd_h;
+    std::uint32_t mip_count;
+    std::uint32_t compression;
+    std::uint64_t data_offset;
+    std::uint64_t comp_bytes;
+    std::uint64_t raw_bytes;
+};
+
+struct AiTexRecord {
+    AiPackEntry entry;
+    std::uint32_t cached_dec = 0xFFFFFFFFu;
+};
+
+struct AiPackState {
+    bool loaded = false;
+    const std::uint8_t *mapped = nullptr;
+    std::size_t mapped_bytes = 0;
+    int fd = -1;
+    std::unordered_map<std::uint64_t, AiTexRecord> entries;
+    bool size_mask[11][11] = {};
+    std::uint64_t uploaded_count = 0;
+};
+
+AiPackState g_ai_pack;
+AiPackState g_ai_env_pack;
+AiPackState g_ai_2d_pack;
+AiPackState g_ai_vfx_pack;
+AiPackState g_ai_chris_pack;
+
+inline bool any_ai_pack_loaded() {
+    return g_ai_pack.loaded || g_ai_env_pack.loaded || g_ai_2d_pack.loaded || g_ai_vfx_pack.loaded || g_ai_chris_pack.loaded;
+}
+
+inline bool any_ai_pack_active() {
+    return (g_ai_pack.loaded && g_options.hd_ai_textures) ||
+           (g_ai_env_pack.loaded && g_options.hd_ai_environments) ||
+           (g_ai_2d_pack.loaded && g_options.hd_ai_portraits) ||
+           (g_ai_vfx_pack.loaded && g_options.hd_ai_vfx) ||
+           (g_ai_chris_pack.loaded && g_options.chris_royal_armor);
+}
+
+inline void clear_ai_cached_decs() {
+    for (auto &kv : g_ai_pack.entries) kv.second.cached_dec = 0xFFFFFFFFu;
+    for (auto &kv : g_ai_env_pack.entries) kv.second.cached_dec = 0xFFFFFFFFu;
+    for (auto &kv : g_ai_2d_pack.entries) kv.second.cached_dec = 0xFFFFFFFFu;
+    for (auto &kv : g_ai_vfx_pack.entries) kv.second.cached_dec = 0xFFFFFFFFu;
+    for (auto &kv : g_ai_chris_pack.entries) kv.second.cached_dec = 0xFFFFFFFFu;
+}
+
+inline bool tex_tracking_enabled() {
+    return g_tex_overrides_enabled || g_tex_dump_enabled || any_ai_pack_loaded();
+}
+
 // Canonical Huffman table construction (Huff::build, decode_huff) and RFC 1951 block
 // decoding in inflate_rfc1951 are derived from Mark Adler's puff.c / puff.h
 // (zlib contrib/puff, version 2.3). This is an altered version, rewritten in C++.
@@ -1900,7 +1981,7 @@ void note_tex_size_in_index(std::uint32_t w, std::uint32_t h) {
 }
 
 void track_tex_key(std::uint64_t key) {
-    if (!g_tex_overrides_enabled || !key || key == 1ull) return;
+    if (!tex_tracking_enabled() || !key || key == 1ull) return;
     auto it = g_tex_index.find(key);
     if (it == g_tex_index.end()) return;
     TexIndexEntry &e = it->second;
@@ -1909,6 +1990,117 @@ void track_tex_key(std::uint64_t key) {
         g_tracked_tex_keys.push_back(key);
         check_tex_entry_stat(e);
     }
+}
+
+void unload_ai_pack(AiPackState &pack) {
+#ifdef __APPLE__
+    if (pack.mapped && pack.mapped_bytes > 0) {
+        ::munmap(const_cast<std::uint8_t *>(pack.mapped), pack.mapped_bytes);
+    }
+    if (pack.fd >= 0) {
+        ::close(pack.fd);
+    }
+#endif
+    pack.loaded = false;
+    pack.mapped = nullptr;
+    pack.mapped_bytes = 0;
+    pack.fd = -1;
+    pack.entries.clear();
+    std::memset(pack.size_mask, 0, sizeof pack.size_mask);
+    pack.uploaded_count = 0;
+}
+
+std::filesystem::path find_ai_pack_path(const char *env_var, const char *pack_filename) {
+    std::error_code ec;
+    const std::string env_p = os::env(env_var);
+    if (!env_p.empty()) {
+        const std::filesystem::path p = os::path(env_p);
+        if (std::filesystem::is_regular_file(p, ec)) return p;
+    }
+#ifdef __APPLE__
+    char exe_buf[4096];
+    std::uint32_t exe_sz = sizeof exe_buf;
+    if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
+        const std::filesystem::path exe_p = std::filesystem::weakly_canonical(os::path(exe_buf), ec);
+        const std::filesystem::path bundle_pack = exe_p.parent_path().parent_path() / "Resources" / "hd_textures" / pack_filename;
+        if (std::filesystem::is_regular_file(bundle_pack, ec)) return bundle_pack;
+    }
+#endif
+    const std::string rel = std::string("hd_textures/") + pack_filename;
+    const std::string parent_rel = std::string("../hd_textures/") + pack_filename;
+    const std::string game_rel = std::string("games/SuikodenIII/hd_textures/") + pack_filename;
+    const std::string parent_game_rel = std::string("../games/SuikodenIII/hd_textures/") + pack_filename;
+    for (const std::string &cand : {rel, parent_rel, game_rel, parent_game_rel}) {
+        const std::filesystem::path p = os::path(cand);
+        if (std::filesystem::is_regular_file(p, ec)) return p;
+    }
+    return {};
+}
+
+void init_single_ai_pack(AiPackState &pack, const char *env_var, const char *pack_filename, const char *label) {
+    unload_ai_pack(pack);
+#ifdef __APPLE__
+    const std::filesystem::path pack_path = find_ai_pack_path(env_var, pack_filename);
+    if (pack_path.empty()) return;
+    const std::string utf8 = os::utf8(pack_path);
+    const int fd = ::open(utf8.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || static_cast<std::size_t>(st.st_size) < sizeof(AiPackHeader)) {
+        ::close(fd);
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(st.st_size);
+    void *mapped = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) {
+        ::close(fd);
+        return;
+    }
+    const auto *base = static_cast<const std::uint8_t *>(mapped);
+    AiPackHeader hdr{};
+    std::memcpy(&hdr, base, sizeof hdr);
+    if (std::memcmp(hdr.magic, "HDTX4X\0\0", 8) != 0 || hdr.version != 1u ||
+        hdr.index_offset + static_cast<std::uint64_t>(hdr.count) * sizeof(AiPackEntry) > bytes) {
+        ::munmap(mapped, bytes);
+        ::close(fd);
+        return;
+    }
+    pack.fd = fd;
+    pack.mapped = base;
+    pack.mapped_bytes = bytes;
+    pack.entries.reserve(hdr.count);
+    const auto *raw_entries = reinterpret_cast<const AiPackEntry *>(base + hdr.index_offset);
+    for (std::uint32_t i = 0; i < hdr.count; ++i) {
+        const AiPackEntry &e = raw_entries[i];
+        if (e.data_offset + e.comp_bytes > bytes || e.raw_bytes == 0 || (e.raw_bytes & 3ull) != 0) continue;
+        pack.entries[e.hash] = AiTexRecord{e, 0xFFFFFFFFu};
+        for (std::uint32_t tw = 0; tw <= 10; ++tw)
+            if ((1u << tw) == e.orig_w)
+                for (std::uint32_t th = 0; th <= 10; ++th)
+                    if ((1u << th) == e.orig_h) pack.size_mask[tw][th] = true;
+    }
+    pack.loaded = !pack.entries.empty();
+    if (pack.loaded) {
+        if (g_state_vram_1x.size() < kMemorySize) g_state_vram_1x.assign(kMemorySize, 0);
+        if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
+        std::fprintf(stderr, "[ai-tex] mmap-loaded %zu 4x %s textures from %s (%.1f MB)\n",
+                     pack.entries.size(), label, utf8.c_str(), static_cast<double>(bytes) / 1e6);
+    } else {
+        unload_ai_pack(pack);
+    }
+#else
+    (void)env_var;
+    (void)pack_filename;
+    (void)label;
+#endif
+}
+
+void init_ai_pack() {
+    if (g_options.hd_ai_textures) init_single_ai_pack(g_ai_pack, "PS2_AI_TEX_PACK", "characters_4x.pack", "character/enemy");
+    if (g_options.hd_ai_environments) init_single_ai_pack(g_ai_env_pack, "PS2_AI_ENV_PACK", "environments_4x.pack", "environment/scenery");
+    if (g_options.hd_ai_portraits) init_single_ai_pack(g_ai_2d_pack, "PS2_AI_2D_PACK", "portraits_2d_4x.pack", "2D portrait/art");
+    if (g_options.hd_ai_vfx) init_single_ai_pack(g_ai_vfx_pack, "PS2_AI_VFX_PACK", "vfx_4x.pack", "magic/battle VFX");
+    if (g_options.chris_royal_armor) init_single_ai_pack(g_ai_chris_pack, "PS2_CHRIS_ARMOR_PACK", "chris_royal_armor_4x.pack", "Chris Royal Armor");
 }
 
 void note_tex_upload_key(std::uint32_t dbp, std::uint64_t key) {
@@ -1965,6 +2157,8 @@ void init_tex_overrides() {
     g_tex_dump_enabled = false;
     g_tex_dump_dir.clear();
     g_dumped_tex_keys.clear();
+
+    init_ai_pack();
 
     const std::string dump_opt = os::env("PS2_TEX_DUMP");
     if (!dump_opt.empty() && dump_opt != "0") {
@@ -2490,10 +2684,11 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     }
 
     const auto word_count = static_cast<std::uint32_t>(words.size());
-    if (g_override_used + word_count > kDecodedOverrideWords) {
+    if (g_override_used + word_count > g_override_capacity_words) {
         g_override_used = 0;
         for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-        if (word_count > kDecodedOverrideWords) return 0xFFFFFFFFu;
+        clear_ai_cached_decs();
+        if (word_count > g_override_capacity_words) return 0xFFFFFFFFu;
     }
     const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
     g_override_used += word_count;
@@ -2502,6 +2697,83 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     e.dirty = false;
     std::fprintf(stderr, "[gpu] loaded live %ux .png texture override: %s (%ux%u)\n", 1u << hd_shift, e.active_path.c_str(), png_w, png_h);
     return e.cached_dec;
+}
+
+std::uint32_t resolve_ai_tex(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    if (!any_ai_pack_active() || g_override_capacity_words == 0) return 0xFFFFFFFFu;
+    const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+    if (tw > 10 || th > 10) return 0xFFFFFFFFu;
+    const bool chris_size_ok = g_options.chris_royal_armor && g_ai_chris_pack.loaded && g_ai_chris_pack.size_mask[tw][th];
+    const bool vfx_loaded = g_ai_vfx_pack.loaded && g_ai_vfx_pack.size_mask[tw][th];
+    const bool vfx_size_ok = g_options.hd_ai_vfx && vfx_loaded;
+    const bool char_size_ok = g_options.hd_ai_textures && g_ai_pack.loaded && g_ai_pack.size_mask[tw][th];
+    const bool env_size_ok = g_options.hd_ai_environments && g_ai_env_pack.loaded && g_ai_env_pack.size_mask[tw][th];
+    const bool port_size_ok = g_options.hd_ai_portraits && g_ai_2d_pack.loaded && g_ai_2d_pack.size_mask[tw][th];
+    if (!chris_size_ok && !vfx_size_ok && !char_size_ok && !env_size_ok && !port_size_ok) return 0xFFFFFFFFu;
+    if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
+    const std::uint64_t base_key = lookup_drawn_tex_key(w, base_w, base_h);
+    if (!base_key || base_key == 1ull) return 0xFFFFFFFFu;
+    const std::uint64_t pal_key = clut_tex_key(w, base_key);
+
+    AiPackState *hit_pack = nullptr;
+    AiTexRecord *hit_rec = nullptr;
+    const auto lookup_in = [&](AiPackState &pack) -> bool {
+        auto it = pack.entries.find(pal_key);
+        if (it == pack.entries.end() && pal_key != base_key) it = pack.entries.find(base_key);
+        if (it == pack.entries.end()) return false;
+        hit_pack = &pack;
+        hit_rec = &it->second;
+        return true;
+    };
+    if (chris_size_ok && lookup_in(g_ai_chris_pack)) {
+        // Chris Royal Armor overrides characters_4x.pack when enabled
+    } else if (vfx_loaded && lookup_in(g_ai_vfx_pack)) {
+        if (!g_options.hd_ai_vfx) return 0xFFFFFFFFu;
+    } else if (!(char_size_ok && lookup_in(g_ai_pack)) &&
+               !(env_size_ok && lookup_in(g_ai_env_pack)) &&
+               !(port_size_ok && lookup_in(g_ai_2d_pack))) {
+        return 0xFFFFFFFFu;
+    }
+
+    AiTexRecord &rec = *hit_rec;
+    if (rec.entry.orig_w != base_w || rec.entry.orig_h != base_h) return 0xFFFFFFFFu;
+    if (rec.cached_dec != 0xFFFFFFFFu) return rec.cached_dec;
+
+    const std::uint32_t word_count = static_cast<std::uint32_t>(rec.entry.raw_bytes / 4ull);
+    if (word_count > g_override_capacity_words) return 0xFFFFFFFFu;
+    if (g_override_used + word_count > g_override_capacity_words) {
+        g_override_used = 0;
+        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+        clear_ai_cached_decs();
+    }
+
+    const std::uint8_t *upload_ptr = hit_pack->mapped + rec.entry.data_offset;
+    static std::vector<std::uint8_t> dec_tmp;
+    if (rec.entry.compression == 1u) {
+#ifdef __APPLE__
+        dec_tmp.resize(static_cast<std::size_t>(rec.entry.raw_bytes));
+        const std::size_t out_sz = compression_decode_buffer(
+            dec_tmp.data(), dec_tmp.size(),
+            upload_ptr, static_cast<std::size_t>(rec.entry.comp_bytes),
+            nullptr, COMPRESSION_LZ4);
+        if (out_sz != rec.entry.raw_bytes) return 0xFFFFFFFFu;
+        upload_ptr = dec_tmp.data();
+#else
+        return 0xFFFFFFFFu;
+#endif
+    } else if (rec.entry.compression != 0u) {
+        return 0xFFFFFFFFu;
+    }
+
+    const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
+    g_override_used += word_count;
+    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, upload_ptr, rec.entry.raw_bytes);
+    std::uint32_t hd_shift = 2u;
+    if (rec.entry.hd_w == base_w * 8u && rec.entry.hd_h == base_h * 8u) hd_shift = 3u;
+    else if (rec.entry.hd_w == base_w * 2u && rec.entry.hd_h == base_h * 2u) hd_shift = 1u;
+    rec.cached_dec = dec_offset | (hd_shift << 28) | (rec.entry.mip_count > 1u ? 0x80000000u : 0u);
+    ++hit_pack->uploaded_count;
+    return rec.cached_dec;
 }
 
 struct Decode {
@@ -2527,27 +2799,49 @@ void plan_decodes(std::uint32_t prims) {
             }
         }
     };
-    if (g_tex_dump_enabled || g_tex_overrides_enabled) {
+    if (g_tex_dump_enabled || g_tex_overrides_enabled || any_ai_pack_active() || g_options.frontend_menu_bgm) {
+        // Pre-emptively reset the override arena at batch start (before any setup in this batch
+        // allocates from it) if free space is getting low, preventing mid-batch wraparound when
+        // multiple large 4096x4096 (8x) world-map sheets are drawn in the same submit.
+        if (g_override_capacity_words > (96u << 20) &&
+            g_override_used + (96u << 20) > g_override_capacity_words) {
+            g_override_used = 0;
+            for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+            clear_ai_cached_decs();
+        }
         for (std::uint32_t i = 0; i < setups; ++i) {
             std::uint32_t *w = b.setups.data() + i * kSetupWords;
             if (!(w[0] & 2u)) continue;
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const std::uint32_t bw = 1u << tw, bh = 1u << th;
+            // Detect Title Screen (0x1412ba2df7bbc7f6) and Memory Card Load Screen (0x631cc34ee1be8eb7)
+            // for optional Frontend Menu Piano BGM (works whether 2D AI portraits are enabled or not).
+            if (g_options.frontend_menu_bgm && bw == 512u && (bh == 512u || bh == 1024u)) {
+                const std::uint64_t bk = lookup_drawn_tex_key(w, bw, bh);
+                if (bk && bk != 1ull) {
+                    const std::uint64_t pk = clut_tex_key(w, bk);
+                    if (pk == 0x1412ba2df7bbc7f6ull || pk == 0x631cc34ee1be8eb7ull ||
+                        bk == 0x1412ba2df7bbc7f6ull || bk == 0x631cc34ee1be8eb7ull) {
+                        const auto ms = static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count());
+                        ps2::g_frontend_menu_ms.store(ms, std::memory_order_relaxed);
+                    }
+                }
+            }
             // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
-            // skip them for both dumping and overriding so text pages are not snapshotted or frozen when loading a dumped folder back.
+            // skip them for dumping/loose-file overrides, but always allow static .pack hash lookups (e.g. pri_wmap_147 thin map borders).
             bool skip_sparse_page = false;
             if (bw * bh >= 262144u) {
                 ensure_setup_taps();
                 const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0);
                 if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
             }
-            if (!skip_sparse_page) {
-                if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
-                if (g_tex_overrides_enabled) {
-                    const std::uint32_t ov = resolve_tex_override(w, bw, bh);
-                    if (ov != 0xFFFFFFFFu) w[24] = ov;
-                }
-            }
+            if (!skip_sparse_page && g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
+            std::uint32_t ov = 0xFFFFFFFFu;
+            if (!skip_sparse_page && g_tex_overrides_enabled) ov = resolve_tex_override(w, bw, bh);
+            if (ov == 0xFFFFFFFFu && any_ai_pack_active()) ov = resolve_ai_tex(w, bw, bh);
+            if (ov != 0xFFFFFFFFu) w[24] = ov;
         }
     }
     if (!g_decode) return;
@@ -2892,7 +3186,10 @@ void flush_batch() {
     const std::uint32_t list_offset = tile_offset + lists.table;
     std::uint32_t snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run;
     const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run);
-    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset});
+    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset,
+                                             ps2::g_options.hd_ui_smooth ? 1u : 0u, ps2::g_options.true_color_24bit ? 1u : 0u,
+                                             static_cast<std::uint32_t>(b.dimx & 0xFFFFFFFFull), static_cast<std::uint32_t>(b.dimx >> 32),
+                                             ps2::g_options.hd_3d_smooth ? 1u : 0u});
     note_raster(prims, lists.tiles, lists.total, snapshot);
     if (stat::g_on) {
         stat::batch(prims, kWhyName[g_why]);
@@ -3094,7 +3391,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
         }
         if (cached) source = 0x80000000u;
         if (g_cache_seen.size() > 65536) g_cache_seen.clear();
-    } else if ((g_tex_overrides_enabled || g_tex_dump_enabled) && im.done == 0 && n >= 64) {
+    } else if (tex_tracking_enabled() && im.done == 0 && n >= 64) {
         upload_key = content_key(bytes, n);
     }
     if (!source) offset = arena_append(bytes, n);
@@ -3111,7 +3408,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const Range pal_range_of_upload = op.range;
     queue_pre(op);
     const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
-    if (g_tex_overrides_enabled || g_tex_dump_enabled) {
+    if (tex_tracking_enabled()) {
         if (op.range.lo < op.range.hi) {
             const std::uint32_t b0 = static_cast<std::uint32_t>(op.range.lo >> 8) & 0x3FFFu;
             const std::uint32_t b1 = static_cast<std::uint32_t>((op.range.hi - 1) >> 8) & 0x3FFFu;
@@ -3211,6 +3508,10 @@ void run(Job &j) {
     wgpuDevicePoll(g_device, false, nullptr);
     if (j.view) {
         wgpuSurfacePresent(g_surface);
+        if (!g_metal_hud_first_present_done) {
+            g_metal_hud_first_present_done = true;
+            ps2_apply_metal_hud(g_metal_layer_ptr, ps2::g_options.metal_hud);
+        }
         wgpuTextureViewRelease(j.view);
         wgpuTextureRelease(j.texture);
     }
@@ -3290,9 +3591,9 @@ WGPUBuffer make_buffer(std::uint64_t size, WGPUBufferUsage usage) {
 }
 
 WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
-    WGPUBindGroupEntry e[8] = {};
-    WGPUBuffer buffers[8] = {g_vram, g_tables, params, data, g_clut, g_scratch, g_cache, g_decoded};
-    for (int i = 0; i < 8; ++i) {
+    WGPUBindGroupEntry e[9] = {};
+    WGPUBuffer buffers[9] = {g_vram, g_tables, params, data, g_clut, g_scratch, g_cache, g_decoded, g_hd_color};
+    for (int i = 0; i < 9; ++i) {
         e[i] = WGPU_BIND_GROUP_ENTRY_INIT;
         e[i].binding = static_cast<std::uint32_t>(i);
         e[i].buffer = buffers[i];
@@ -3300,7 +3601,7 @@ WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
     }
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g_layout;
-    d.entryCount = 8;
+    d.entryCount = 9;
     d.entries = e;
     return wgpuDeviceCreateBindGroup(g_device, &d);
 }
@@ -3363,6 +3664,7 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    if (!pipeline) hd_font::render_pass(rp);
     if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
         const std::uint32_t ox = std::min(g_overlay.x, g_surface_width - 1), oy = std::min(g_overlay.y, g_surface_height - 1);
@@ -3438,6 +3740,89 @@ void blit_check() {
     wgpuBufferRelease(read);
     wgpuTextureRelease(tex[0]);
     wgpuTextureRelease(tex[1]);
+}
+
+void dump_present_if_requested() {
+    static const std::string dir = os::env("PS2_PRESENT_DIR");
+    static const std::string fstr = os::env("PS2_PRESENT_FRAME");
+    static std::vector<std::uint64_t> done_frames;
+    if (dir.empty() || fstr.empty()) return;
+    static const std::vector<std::uint64_t> targets = [&] {
+        std::vector<std::uint64_t> v;
+        std::size_t pos = 0;
+        while (pos < fstr.size()) {
+            const std::size_t comma = fstr.find(',', pos);
+            v.push_back(std::strtoull(fstr.substr(pos, comma - pos).c_str(), nullptr, 10));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return v;
+    }();
+    const std::uint64_t pf = ps2::gs::present_frame();
+    std::uint64_t matched = 0;
+    for (const std::uint64_t t : targets) {
+        if (pf >= t && std::find(done_frames.begin(), done_frames.end(), t) == done_frames.end()) {
+            matched = t;
+            break;
+        }
+    }
+    if (!matched) return;
+    done_frames.push_back(matched);
+    const std::uint32_t w = g_surface_width, h = g_surface_height;
+    if (!w || !h) return;
+    const std::uint32_t row = (w * 4 + 255) / 256 * 256;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = {w, h, 1};
+    td.format = g_surface_format;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    WGPUTexture tex = wgpuDeviceCreateTexture(g_device, &td);
+    WGPUTextureView v = wgpuTextureCreateView(tex, nullptr);
+    WGPUBuffer read = make_buffer(static_cast<std::uint64_t>(row) * h, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    encode_present(enc, v, nullptr);
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = tex;
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = read;
+    dst.layout.bytesPerRow = row;
+    dst.layout.rowsPerImage = h;
+    const WGPUExtent3D size = {w, h, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &size);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+    wgpuTextureViewRelease(v);
+    bool done = false;
+    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowProcessEvents;
+    cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
+    cb.userdata1 = &done;
+    wgpuBufferMapAsync(read, WGPUMapMode_Read, 0, static_cast<std::uint64_t>(row) * h, cb);
+    wait_until(done);
+    if (const auto *b = static_cast<const std::uint8_t *>(wgpuBufferGetConstMappedRange(read, 0, static_cast<std::size_t>(row) * h))) {
+        const bool bgra = (g_surface_format == WGPUTextureFormat_BGRA8Unorm || g_surface_format == WGPUTextureFormat_BGRA8UnormSrgb);
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/present_%05llu.ppm", dir.c_str(), static_cast<unsigned long long>(ps2::gs::present_frame()));
+        if (std::FILE *f = os::open(path, "wb")) {
+            std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+            std::vector<std::uint8_t> line(w * 3);
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const std::uint8_t *p = b + static_cast<std::size_t>(row) * y;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    line[x * 3 + 0] = bgra ? p[x * 4 + 2] : p[x * 4 + 0];
+                    line[x * 3 + 1] = p[x * 4 + 1];
+                    line[x * 3 + 2] = bgra ? p[x * 4 + 0] : p[x * 4 + 2];
+                }
+                std::fwrite(line.data(), 1, line.size(), f);
+            }
+            std::fclose(f);
+            std::fprintf(stderr, "[present-dump] wrote %s (%ux%u)\n", path, w, h);
+        }
+    }
+    wgpuBufferUnmap(read);
+    wgpuBufferRelease(read);
+    wgpuTextureRelease(tex);
 }
 
 // PS2_GPU_PROFILE in a window also times the picture's render pass (blit and overlay), as a line "present" after the frame's commands.
@@ -4267,6 +4652,7 @@ std::uint32_t make_setup(const State &st, std::uint64_t attr, std::uint32_t *w) 
     if ((c.tex0 >> 34) & 1u) flags |= 8192u;
     if ((c.tex1 >> 5) & 1u) flags |= 16384u;
     if ((st.texa >> 15) & 1u) flags |= 32768u;
+    if (st.dthe & 1u) flags |= 65536u;
     const std::uint32_t zpsm = 0x30u | (static_cast<std::uint32_t>(c.zbuf >> 24) & 0xFu);
     w[0] = flags;
     w[1] = (static_cast<std::uint32_t>(c.frame) & 0x1FFu) * 32u;
@@ -4664,6 +5050,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     }
     WGPULimits supported = WGPU_LIMITS_INIT;
     wgpuAdapterGetLimits(adapter, &supported);
+    g_max_storage_bytes = supported.maxStorageBufferBindingSize;
     WGPULimits limits = WGPU_LIMITS_INIT;
     limits.maxStorageBufferBindingSize = supported.maxStorageBufferBindingSize;
     limits.maxBufferSize = supported.maxBufferSize;
@@ -4790,6 +5177,14 @@ bool init(Mode m) {
     // PS2_SHARP_2D: how upscaled 2D art (text, icons, menus) is filtered, see SHARP in gs.wgsl: 0 plain bilinear, 1 sharp (the
     // default), 2 sharpest
     if (const char *sharp = std::getenv("PS2_SHARP_2D")) g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
+    if (const char *hd_ui = std::getenv("PS2_HD_UI")) ps2::g_options.hd_ui_smooth = std::atoi(hd_ui) != 0;
+    if (const char *tc = std::getenv("PS2_TRUE_COLOR")) ps2::g_options.true_color_24bit = std::atoi(tc) != 0;
+    if (const char *hd_3d = std::getenv("PS2_HD_3D")) ps2::g_options.hd_3d_smooth = std::atoi(hd_3d) != 0;
+    if (const char *ai = std::getenv("PS2_AI_TEX")) ps2::g_options.hd_ai_textures = std::atoi(ai) != 0 && std::string(ai) != "off";
+    if (const char *ae = std::getenv("PS2_AI_ENV")) ps2::g_options.hd_ai_environments = std::atoi(ae) != 0 && std::string(ae) != "off";
+    if (const char *a2 = std::getenv("PS2_AI_2D")) ps2::g_options.hd_ai_portraits = std::atoi(a2) != 0 && std::string(a2) != "off";
+    if (const char *av = std::getenv("PS2_AI_VFX")) ps2::g_options.hd_ai_vfx = std::atoi(av) != 0 && std::string(av) != "off";
+    if (const char *ca = std::getenv("PS2_CHRIS_ARMOR")) ps2::g_options.chris_royal_armor = std::atoi(ca) != 0 && std::string(ca) != "off";
     g_copy_words = (1u << 20) * g_scale * g_scale;
     if (const int tile = std::atoi(os::env("PS2_TILE").c_str()); tile == 4 || tile == 8 || tile == 16) g_tile = tile;
     g_strips = os::env("PS2_GPU_STRIPS") == "1";
@@ -4816,9 +5211,19 @@ bool init(Mode m) {
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
-    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
-    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);
+    g_override_capacity_words = 0;
+    if (g_tex_overrides_enabled || any_ai_pack_loaded()) {
+        const std::uint64_t max_words = g_max_storage_bytes / 4ull;
+        const std::uint64_t headroom = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords;
+        const std::uint64_t target_words = any_ai_pack_loaded() ? (250ull << 20) : static_cast<std::uint64_t>(kDecodedOverrideWords);
+        if (max_words > headroom) {
+            g_override_capacity_words = static_cast<std::uint32_t>(std::min<std::uint64_t>({target_words, max_words - headroom, (1u << 28) - headroom}));
+        }
+    }
+    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + g_override_capacity_words;
+    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_override_capacity_words > 0 ? WGPUBufferUsage_CopyDst : 0);
     g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    g_hd_color = make_buffer((static_cast<std::uint64_t>(kMemorySize) / 2) * g_scale * g_scale * 4, WGPUBufferUsage_Storage);
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
     g_dec_stat = !os::env("PS2_DECODE_CACHE_STAT").empty();
@@ -4834,11 +5239,11 @@ bool init(Mode m) {
         g_query_read = make_buffer(16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
 
-    WGPUBindGroupLayoutEntry le[8] = {};
-    const WGPUBufferBindingType types[8] = {WGPUBufferBindingType_Storage, WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Uniform,
+    WGPUBindGroupLayoutEntry le[9] = {};
+    const WGPUBufferBindingType types[9] = {WGPUBufferBindingType_Storage, WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Uniform,
                                             WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Storage, WGPUBufferBindingType_Storage,
-                                            WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Storage};
-    for (int i = 0; i < 8; ++i) {
+                                            WGPUBufferBindingType_ReadOnlyStorage, WGPUBufferBindingType_Storage, WGPUBufferBindingType_Storage};
+    for (int i = 0; i < 9; ++i) {
         le[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         le[i].binding = static_cast<std::uint32_t>(i);
         le[i].visibility = WGPUShaderStage_Compute;
@@ -4847,7 +5252,7 @@ bool init(Mode m) {
         le[i].buffer.minBindingSize = i == 2 ? kParamStride : 0;
     }
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    ld.entryCount = 8;
+    ld.entryCount = 9;
     ld.entries = le;
     g_layout = wgpuDeviceCreateBindGroupLayout(g_device, &ld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
@@ -5012,6 +5417,32 @@ static bool compile_pipelines() {
     return true;
 }
 
+static bool is_ui_portrait_2d(std::uint32_t prim, const Vertex *v, const std::uint32_t *setup, std::uint32_t flags, bool fst, std::uint32_t mip_top, std::uint32_t prim_word1) {
+    if (!(flags & 2u) || (prim_word1 & kUpscaledSource) || mip_top != 0) return false;
+    if (setup[12] == hd_font::font_tbp()) return false;
+    const std::uint32_t tpsm = setup[14];
+    const bool palettized = tpsm == 0x13u || tpsm == 0x14u || tpsm == 0x1Bu || tpsm == 0x24u || tpsm == 0x2Cu;
+    if (!palettized && !fst) return false;
+    if (prim == 6) return true;
+    if (prim == 3 || prim == 4 || prim == 5) {
+        if (v[0].z != v[1].z || v[1].z != v[2].z) return false;
+        if (!fst && (std::fabs(v[0].q - v[1].q) > 1e-4f || std::fabs(v[1].q - v[2].q) > 1e-4f || v[0].q <= 0.0f)) return false;
+        const bool axis_x = v[0].x == v[1].x || v[0].x == v[2].x || v[1].x == v[2].x;
+        const bool axis_y = v[0].y == v[1].y || v[0].y == v[2].y || v[1].y == v[2].y;
+        return axis_x && axis_y;
+    }
+    return false;
+}
+
+static bool is_3d_triangle(std::uint32_t prim, const Vertex *v, bool fst, std::uint32_t prim_word1) {
+    if ((prim != 3 && prim != 4 && prim != 5) || (prim_word1 & (kUpscaledSource | kUiSmooth))) return false;
+    const bool flat_z = v[0].z == v[1].z && v[1].z == v[2].z;
+    const bool axis_x = v[0].x == v[1].x || v[0].x == v[2].x || v[1].x == v[2].x;
+    const bool axis_y = v[0].y == v[1].y || v[0].y == v[2].y || v[1].y == v[2].y;
+    const bool persp = !fst && (v[0].q != v[1].q || v[1].q != v[2].q || std::fabs(v[0].q - 1.0f) > 1e-4f);
+    return persp || !flat_z || !(axis_x && axis_y);
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
@@ -5020,6 +5451,7 @@ void draw(const State &st, const Vertex *v, int count) {
     const Context &c = st.ctx[(attr >> 9) & 1u];
     SetupCache &cache = g_setup_cache;
     if (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot
+        || ((st.dthe & 1u) != ((cache.flags >> 16) & 1u))
         || (cache.waits && hw::live_ready_changed(cache.ready_seen))
         ) {
         cache.generation = g_setup_generation;
@@ -5123,6 +5555,7 @@ void draw(const State &st, const Vertex *v, int count) {
     maxx = std::min(maxx, 2047);
     maxy = std::min(maxy, 2047);
     if (minx > maxx || miny > maxy) return;
+    if (hd_font::on_draw(setup[1], prim, flags, v, count, setup, ofx, ofy)) return;
     if (stat::g_on) stat::shape(st, attr, v, count, flags, minx, miny, maxx, maxy, cache.tex.lo, cache.tex.hi);
     if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {  // PS2_BATCH_LOG=<frame>: every shape of that frame, for working out how the batches could be cut differently offline
         int r[4] = {0, 0, 0, 0};
@@ -5134,8 +5567,8 @@ void draw(const State &st, const Vertex *v, int count) {
     Batch &b = g_batch;
     const bool zte = flags & 512u;
     const std::uint64_t key = cache.key;
-    if (b.key != ~0ull && b.key != key) {
-        g_why = kWhyKey;
+    if (b.key != ~0ull && (b.key != key || b.dimx != st.dimx)) {
+        g_why = b.key != key ? kWhyKey : kWhyFlush;
         emit_all();
     }
     int sroute = 0;
@@ -5208,6 +5641,7 @@ void draw(const State &st, const Vertex *v, int count) {
     if (b.prims.empty()) {
         b.texflushes = g_texflushes;
         b.key = key;
+        b.dimx = st.dimx;
         b.fbp = setup[1];
         b.fbw = setup[2];
         b.fpsm = setup[3];
@@ -5260,6 +5694,8 @@ void draw(const State &st, const Vertex *v, int count) {
                 rec[1] |= kUpscaledSource;
         }
     }
+    if (is_ui_portrait_2d(prim, v, setup, flags, fst, cache.mip_top, rec[1])) rec[1] |= kUiSmooth;
+    else if (is_3d_triangle(prim, v, fst, rec[1])) rec[1] |= kSmooth3D;
     rec[0] = setup_index;
     rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
     rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
@@ -5298,6 +5734,7 @@ void image_begin(const State &s) {
     im.bpp = bits_per_pixel(im.dpsm);
     im.id = ++g_image_ids ? g_image_ids : ++g_image_ids;
     im.active = im.total != 0;
+    if (im.active) hd_font::on_image_begin(im.dbp, im.dbw, im.dpsm);
     if (stat::g_on && im.active) stat::upload(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay), im.rrw, im.total / im.rrw, static_cast<std::uint64_t>(im.total) * im.bpp / 8);
 }
 
@@ -5379,7 +5816,7 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     op.range = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
                    : region(cbp, 1, cpsm, 0, 0, 15, 15);
     queue_pre(op);
-    if ((g_tex_dump_enabled || g_tex_overrides_enabled) && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
+    if (tex_tracking_enabled() && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         g_dump_clut[next] = g_dump_clut[g_clut_slot];
         std::uint32_t f[5];
@@ -5624,7 +6061,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     dec_reset();  // memory and palette are new: nothing kept is valid
     const std::size_t words = kMemorySize / 4;
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
-    if ((g_tex_overrides_enabled || g_tex_dump_enabled) && from > 0 && vram.size() >= words * from) {
+    if (tex_tracking_enabled() && from > 0 && vram.size() >= words * from) {
         std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
         g_ident_tex_key.clear();
         g_state_vram_1x.resize(kMemorySize);
@@ -5633,7 +6070,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
             std::memcpy(&g_state_vram_1x[w * 4], &word, 4);
         }
     }
-    if ((g_tex_dump_enabled || g_tex_overrides_enabled) && clut.size() >= kClutEntries) {
+    if (tex_tracking_enabled() && clut.size() >= kClutEntries) {
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         std::memcpy(g_dump_clut[g_clut_slot].data(), clut.data(), kClutEntries * 4);
     }
@@ -5698,6 +6135,7 @@ void configure_surface() {
     }
 #endif
     wgpuSurfaceConfigure(g_surface, &config);
+    ps2_apply_metal_hud(g_metal_layer_ptr, ps2::g_options.metal_hud);
 }
 
 const char *present_mode_name(WGPUPresentMode mode) {
@@ -5726,6 +6164,8 @@ bool attach_surface(const SurfaceTarget &target) {
     sd.nextInChain = &hwnd.chain;
 #elif defined(__APPLE__)
     if (target.kind != SurfaceTarget::Metal || !target.surface) return false;
+    g_metal_layer_ptr = target.surface;
+    g_metal_hud_first_present_done = false;
     WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
     metal.layer = target.surface;
     sd.nextInChain = &metal.chain;
@@ -5872,6 +6312,7 @@ bool attach_surface(const SurfaceTarget &target) {
     bd.entryCount = 2;
     bd.entries = be;
     g_blit_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    hd_font::init_gpu(g_device, g_queue, g_surface_format);
     return g_blit != nullptr;
 }
 
@@ -6005,10 +6446,15 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
 std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
     const DisplayOverlay &o = src.overlay;
     return push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, scratch_at,
-                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height});
+                        o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby, static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height,
+                        ps2::g_options.true_color_24bit ? 1u : 0u});
 }
 
 std::uint32_t scale() { return g_scale; }
+
+static std::uint32_t blit_options_now() {
+    return ps2::video_options() | (g_options.hd_3d_smooth ? 8u : 0u);
+}
 
 void set_scale(std::uint32_t new_scale) {
     new_scale = std::clamp<std::uint32_t>(new_scale, 1u, 4u);
@@ -6039,9 +6485,11 @@ void set_scale(std::uint32_t new_scale) {
     g_strips = tiles::strips() != 0;
 
     if (g_vram) wgpuBufferRelease(g_vram);
+    if (g_hd_color) wgpuBufferRelease(g_hd_color);
     if (g_scratch) wgpuBufferRelease(g_scratch);
     if (g_readback) wgpuBufferRelease(g_readback);
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+    g_hd_color = make_buffer((static_cast<std::uint64_t>(kMemorySize) / 2) * g_scale * g_scale * 4, WGPUBufferUsage_Storage);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 
@@ -6073,7 +6521,7 @@ void set_scale(std::uint32_t new_scale) {
         const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
         const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-        const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+        const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options_now()};
         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
         ++g_field;
         g_have_previous = true;
@@ -6113,7 +6561,7 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
     const DisplayOverlay &o = src.overlay;
     const std::uint32_t words[29] = {src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u, o.active ? 1u : 0u, o.fbp, o.fbw, o.psm, o.dbx, o.dby,
                                      static_cast<std::uint32_t>(o.x), static_cast<std::uint32_t>(o.y), o.width, o.height, g_surface_width, g_surface_height,
-                                     g_options.widescreen ? 1u : 0u, ps2::video_options(), g_scale, g_overlay.on ? 1u : 0u, g_overlay.x, g_overlay.y, g_overlay.width, g_overlay.height, g_picture_epoch};
+                                     (g_options.widescreen ? 1u : 0u) | (g_options.hd_font ? 2u : 0u) | (g_options.proportional_kerning ? 4u : 0u) | (g_options.hd_ui_smooth ? 8u : 0u) | (g_options.true_color_24bit ? 16u : 0u) | (g_options.hd_3d_smooth ? 32u : 0u) | (g_options.hd_ai_textures ? 64u : 0u) | (g_options.hd_ai_environments ? 128u : 0u) | (g_options.hd_ai_portraits ? 256u : 0u) | (g_options.hd_ai_vfx ? 512u : 0u) | (g_options.chris_royal_armor ? 1024u : 0u), ps2::video_options(), g_scale, g_overlay.on ? 1u : 0u, g_overlay.x, g_overlay.y, g_overlay.width, g_overlay.height, g_picture_epoch};
     std::memcpy(key, words, sizeof words);
 }
 
@@ -6170,8 +6618,9 @@ bool present(const DisplaySource &src) {
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options_now()};
     post::drain();  // the last picture is presented before this one's acquire
+    hd_font::on_present(src.fbp, src.dbx, src.dby, src.width, src.height, vw, vh);
     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
     post::g_blit_pending = true;
     ++g_field;
@@ -6197,6 +6646,7 @@ bool present(const DisplaySource &src) {
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
         if (st.texture) wgpuTextureRelease(st.texture);
         submit();  // the chip still gets the work; only the screen misses this picture
+        dump_present_if_requested();
         g_same.valid = false;  // the screen does not show this picture: the next one is presented even if it looks the same
         if (reconfigure) configure_surface();
         return true;
@@ -6207,6 +6657,7 @@ bool present(const DisplaySource &src) {
     post::g_present_texture = st.texture;
     submit(target);
     post::g_present_texture = nullptr;
+    dump_present_if_requested();
     if (log.on) log.lap(log.submit);
     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
 #ifndef __EMSCRIPTEN__
@@ -6362,6 +6813,7 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
 
 bool present_again() {
     if (!g_surface) return false;
+    ps2_apply_metal_hud(g_metal_layer_ptr, ps2::g_options.metal_hud);
     post::drain();
     apply_pending_scale();
     if (!g_have_previous) return false;
@@ -6370,7 +6822,8 @@ bool present_again() {
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    hd_font::on_present_again(vw, vh);
+    const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), blit_options_now()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &st);

@@ -10,6 +10,7 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(6) var<storage, read> cache: array<u32>;
 @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
+@group(0) @binding(8) var<storage, read_write> hd_color: array<u32>;
 
 override SCALE: u32 = 1u;
 override TILE: u32 = 16u;
@@ -540,14 +541,19 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) {
         return;
     }
+    let tc = prm(19u) != 0u;
     let psm = prm(2u);
     var sy = gid.y;
     if (prm(7u) != 0u) {
         sy = gid.y / 2u;
     }
-    var c = read_sample(psm, prm(0u), prm(1u), prm(3u) + gid.x / SCALE, prm(4u) + sy / SCALE, (sy % SCALE) * SCALE + gid.x % SCALE);
+    let dx = prm(3u) + gid.x / SCALE;
+    let dy = prm(4u) + sy / SCALE;
+    let dk = (sy % SCALE) * SCALE + gid.x % SCALE;
+    let dl = locate(psm, prm(0u), prm(1u), dx, dy);
+    var c = (atomicLoad(&vram[dl.word * SCALE * SCALE + dk]) >> dl.shift) & dl.mask;
     if (psm == PSMCT16 || psm == PSMCT16S) {
-        c = ((c & 0x1Fu) << 3u) | ((c & 0x3E0u) << 6u) | ((c & 0x7C00u) << 9u);
+        c = display_sample16(dl, dk, c, tc);
     }
     c = c | 0xFF000000u;
     // The second read circuit (prm 9..18): its rectangle goes over the picture of the main one (PMODE ALP is 0xFF, all of it shows).
@@ -560,9 +566,13 @@ fn display(@builtin(global_invocation_id) gid: vec3<u32>) {
                 oy = oy / 2u;
             }
             let opsm = prm(12u);
-            var o = read_sample(opsm, prm(10u), prm(11u), prm(13u) + u32(lx) / SCALE, prm(14u) + oy / SCALE, (oy % SCALE) * SCALE + u32(lx) % SCALE);
+            let ox = prm(13u) + u32(lx) / SCALE;
+            let oyy = prm(14u) + oy / SCALE;
+            let ok = (oy % SCALE) * SCALE + u32(lx) % SCALE;
+            let ol = locate(opsm, prm(10u), prm(11u), ox, oyy);
+            var o = (atomicLoad(&vram[ol.word * SCALE * SCALE + ok]) >> ol.shift) & ol.mask;
             if (opsm == PSMCT16 || opsm == PSMCT16S) {
-                o = ((o & 0x1Fu) << 3u) | ((o & 0x3E0u) << 6u) | ((o & 0x7C00u) << 9u);
+                o = display_sample16(ol, ok, o, tc);
             }
             c = o | 0xFF000000u;
         }
@@ -631,6 +641,35 @@ const F_FBA: u32 = 4096u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
+const F_DTHE: u32 = 65536u;
+
+var<private> true_color_enabled: bool = true;
+var<private> dither_lo: u32 = 0u;
+var<private> dither_hi: u32 = 0u;
+
+fn dimx_offset(x: u32, y: u32) -> i32 {
+    let idx = ((y & 3u) << 2u) | (x & 3u);
+    let w = select(dither_lo, dither_hi, idx >= 8u);
+    let nib = (w >> ((idx & 7u) * 4u)) & 0x7u;
+    return bitcast<i32>(nib << 29u) >> 29u;
+}
+
+fn hd_color_idx(l: Loc, k: u32) -> u32 {
+    return (l.word * SCALE * SCALE + k) * 2u + ((l.shift >> 4u) & 1u);
+}
+
+fn display_sample16(l: Loc, k: u32, raw: u32, tc: bool) -> u32 {
+    if (tc) {
+        let idx = hd_color_idx(l, k);
+        if (idx < arrayLength(&hd_color)) {
+            let c32 = hd_color[idx];
+            if ((pack16(c32) & 0x7FFFu) == (raw & 0x7FFFu)) {
+                return c32;
+            }
+        }
+    }
+    return ((raw & 0x1Fu) << 3u) | ((raw & 0x3E0u) << 6u) | ((raw & 0x7C00u) << 9u);
+}
 
 fn load_setup(at: u32) -> Setup {
     var s: Setup;
@@ -895,6 +934,28 @@ fn tap32(s: Setup, page: u32, n: u32, k: u32) -> u32 {
 override SHARP: u32 = 0u;
 var<private> sharp_sprite: bool = false;
 var<private> upscaled_source: bool = false;
+var<private> hd_ui_enabled: bool = true;
+var<private> ui_smooth: bool = false;
+var<private> ui_uv_clamped: bool = false;
+var<private> ui_umin: f32 = 0.0;
+var<private> ui_umax: f32 = 0.0;
+var<private> ui_vmin: f32 = 0.0;
+var<private> ui_vmax: f32 = 0.0;
+var<private> ui_imin_x: i32 = 0;
+var<private> ui_imax_x: i32 = 0;
+var<private> ui_imin_y: i32 = 0;
+var<private> ui_imax_y: i32 = 0;
+var<private> hd_3d_enabled: bool = true;
+var<private> smooth_3d: bool = false;
+var<private> tri_dudx: f32 = 0.0;
+var<private> tri_dvdx: f32 = 0.0;
+var<private> tri_dudy: f32 = 0.0;
+var<private> tri_dvdy: f32 = 0.0;
+var<private> tri_uv_clamped: bool = false;
+var<private> tri_imin_x: i32 = 0;
+var<private> tri_imax_x: i32 = 0;
+var<private> tri_imin_y: i32 = 0;
+var<private> tri_imax_y: i32 = 0;
 
 fn sharpen(f: f32) -> f32 {
     return clamp((f - 0.5) * f32(SCALE) * 0.5 * f32(SHARP) + 0.5, 0.0, 1.0);
@@ -919,6 +980,444 @@ fn sample_upscaled(s: Setup, uin: f32, vin: f32) -> u32 {
     return blend4(tap_upscaled(s, x0, y0), tap_upscaled(s, x0 + 1, y0), tap_upscaled(s, x0, y0 + 1), tap_upscaled(s, x0 + 1, y0 + 1), u - f32(x0), v - f32(y0));
 }
 
+fn ui_set_uv_bounds(s: Setup, u0: f32, u1: f32, v0: f32, v1: f32) {
+    let sx = select(f32(1u << s.tw), 1.0 / 16.0, has(s, F_FST));
+    let sy = select(f32(1u << s.th), 1.0 / 16.0, has(s, F_FST));
+    let lo_u = min(u0, u1) * sx;
+    let hi_u = max(u0, u1) * sx;
+    let lo_v = min(v0, v1) * sy;
+    let hi_v = max(v0, v1) * sy;
+    ui_imin_x = i32(floor(lo_u + 0.01));
+    ui_imax_x = max(ui_imin_x, i32(ceil(hi_u - 0.01)) - 1);
+    ui_imin_y = i32(floor(lo_v + 0.01));
+    ui_imax_y = max(ui_imin_y, i32(ceil(hi_v - 0.01)) - 1);
+    ui_umin = f32(ui_imin_x) + 0.5;
+    ui_umax = f32(ui_imax_x) + 0.5;
+    ui_vmin = f32(ui_imin_y) + 0.5;
+    ui_vmax = f32(ui_imax_y) + 0.5;
+    ui_uv_clamped = true;
+}
+
+fn ui_unpack(c: u32) -> vec4<f32> {
+    return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
+}
+
+fn ui_pack(v: vec4<f32>) -> u32 {
+    let o = vec4<u32>(clamp(v + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
+fn ui_cdiff(ca: vec4<f32>, cb: vec4<f32>) -> f32 {
+    if (ca.w < 1.0 && cb.w < 1.0) {
+        return 0.0;
+    }
+    let d = ca - cb;
+    let dy = abs(0.299 * d.x + 0.587 * d.y + 0.114 * d.z);
+    let du = abs(-0.169 * d.x - 0.331 * d.y + 0.500 * d.z);
+    let dv = abs(0.500 * d.x - 0.419 * d.y - 0.081 * d.z);
+    let vis = min(min(ca.w, cb.w) / 128.0, 1.0);
+    return (dy * 1.4 + (du + dv) * 0.7) * (0.25 + 0.75 * vis) + abs(d.w) * 1.8;
+}
+
+fn ui_fetch(s: Setup, xi: i32, yi: i32, k: u32) -> vec4<f32> {
+    return ui_unpack(fetch(s, clamp(xi, ui_imin_x, ui_imax_x), clamp(yi, ui_imin_y, ui_imax_y), k));
+}
+
+fn ui_blend_tri(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, u: f32, v: f32) -> vec4<f32> {
+    return a + u * (b - a) + v * (c - a);
+}
+
+fn sample_ui_smooth(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    let cu = select(uin, clamp(uin, ui_umin, ui_umax), ui_uv_clamped);
+    let cv = select(vin, clamp(vin, ui_vmin, ui_vmax), ui_uv_clamped);
+    let u = cu - 0.5;
+    let v = cv - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let fx = clamp(u - f32(x0), 0.0, 1.0);
+    let fy = clamp(v - f32(y0), 0.0, 1.0);
+
+    let c00 = ui_fetch(s, x0, y0, k);
+    let c10 = ui_fetch(s, x0 + 1, y0, k);
+    let c01 = ui_fetch(s, x0, y0 + 1, k);
+    let c11 = ui_fetch(s, x0 + 1, y0 + 1, k);
+    let bil = lerp4(lerp4(c00, c10, fx), lerp4(c01, c11, fx), fy);
+
+    let d_main = ui_cdiff(c00, c11);
+    let d_anti = ui_cdiff(c10, c01);
+    let d_top = ui_cdiff(c00, c10);
+    let d_bot = ui_cdiff(c01, c11);
+    let d_lft = ui_cdiff(c00, c01);
+    let d_rgt = ui_cdiff(c10, c11);
+    let contrast = max(max(d_top, d_bot), max(d_lft, d_rgt));
+    if (contrast < 14.0) {
+        return ui_pack(bil);
+    }
+
+    var diff = (d_anti - d_main) * 2.0;
+    // Apply 3x3 crossing tie-breaker only when both cell diagonals are cohesive relative to edge contrast.
+    if (d_main < contrast * 0.45 && d_anti < contrast * 0.45) {
+        let nL0 = ui_fetch(s, x0 - 1, y0, k);
+        let nT0 = ui_fetch(s, x0, y0 - 1, k);
+        let nR1 = ui_fetch(s, x0 + 2, y0 + 1, k);
+        let nB1 = ui_fetch(s, x0 + 1, y0 + 2, k);
+        let nT1 = ui_fetch(s, x0 + 1, y0 - 1, k);
+        let nR0 = ui_fetch(s, x0 + 2, y0, k);
+        let nL1 = ui_fetch(s, x0 - 1, y0 + 1, k);
+        let nB0 = ui_fetch(s, x0, y0 + 2, k);
+        let bg_main = ui_cdiff(c00, nL0) + ui_cdiff(c00, nT0) + ui_cdiff(c11, nR1) + ui_cdiff(c11, nB1);
+        let bg_anti = ui_cdiff(c10, nT1) + ui_cdiff(c10, nR0) + ui_cdiff(c01, nL1) + ui_cdiff(c01, nB0);
+        diff = diff + (bg_main - bg_anti) * 0.25;
+    }
+    if (abs(diff) < 24.0) {
+        return ui_pack(bil);
+    }
+
+    let w_dir = 0.85 * clamp((abs(diff) - 24.0) / 56.0, 0.0, 1.0);
+    var tri = bil;
+    if (diff > 0.0) {
+        if (fx >= fy) {
+            tri = ui_blend_tri(c00, c10, c11, fx, fy);
+        } else {
+            tri = ui_blend_tri(c00, c11, c01, fx, fy);
+        }
+    } else {
+        if (fx + fy <= 1.0) {
+            tri = ui_blend_tri(c00, c10, c01, fx, fy);
+        } else {
+            tri = ui_blend_tri(c11, c01, c10, 1.0 - fx, 1.0 - fy);
+        }
+    }
+    return ui_pack(lerp4(bil, tri, w_dir));
+}
+
+fn tri_set_uv_bounds(s: Setup, u0: f32, u1: f32, v0: f32, v1: f32) {
+    let sx = select(f32(1u << s.tw), 1.0 / 16.0, has(s, F_FST));
+    let sy = select(f32(1u << s.th), 1.0 / 16.0, has(s, F_FST));
+    let lo_u = min(u0, u1) * sx;
+    let hi_u = max(u0, u1) * sx;
+    let lo_v = min(v0, v1) * sy;
+    let hi_v = max(v0, v1) * sy;
+    tri_imin_x = i32(floor(lo_u + 0.01));
+    tri_imax_x = max(tri_imin_x, i32(ceil(hi_u - 0.01)) - 1);
+    tri_imin_y = i32(floor(lo_v + 0.01));
+    tri_imax_y = max(tri_imin_y, i32(ceil(hi_v - 0.01)) - 1);
+    tri_uv_clamped = true;
+}
+
+fn tri_fetch(s: Setup, xi: i32, yi: i32, k: u32) -> vec4<f32> {
+    let cx = select(xi, clamp(xi, tri_imin_x, tri_imax_x), tri_uv_clamped);
+    let cy = select(yi, clamp(yi, tri_imin_y, tri_imax_y), tri_uv_clamped);
+    return ui_unpack(fetch(s, cx, cy, k));
+}
+
+// Alpha-aware bilinear 2x2 blend for 3D textures: prevents transparent (A == 0) background texels from bleeding black fringe into hair/eyelashes/skirts.
+fn blend4_3d(s: Setup, c00: vec4<f32>, c10: vec4<f32>, c01: vec4<f32>, c11: vec4<f32>, fx: f32, fy: f32) -> vec4<f32> {
+    let w = vec4<f32>((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
+    let a = c00.w * w.x + c10.w * w.y + c01.w * w.z + c11.w * w.w;
+    if (has(s, F_TCC)) {
+        let min_a = min(min(c00.w, c10.w), min(c01.w, c11.w));
+        let max_a = max(max(c00.w, c10.w), max(c01.w, c11.w));
+        if (min_a < 2.0 && max_a > 2.0) {
+            let wa = vec4<f32>(c00.w, c10.w, c01.w, c11.w) * w;
+            let sum_wa = wa.x + wa.y + wa.z + wa.w;
+            if (sum_wa > 1e-3) {
+                let rgb = (c00.xyz * wa.x + c10.xyz * wa.y + c01.xyz * wa.z + c11.xyz * wa.w) / sum_wa;
+                return vec4<f32>(rgb, a);
+            }
+        }
+    }
+    return vec4<f32>(c00.xyz * w.x + c10.xyz * w.y + c01.xyz * w.z + c11.xyz * w.w, a);
+}
+
+fn sample_bilinear_3d(s: Setup, uin: f32, vin: f32, k: u32) -> vec4<f32> {
+    let cu = select(uin, clamp(uin, f32(tri_imin_x) + 0.5, f32(tri_imax_x) + 0.5), tri_uv_clamped && has(s, F_ATE));
+    let cv = select(vin, clamp(vin, f32(tri_imin_y) + 0.5, f32(tri_imax_y) + 0.5), tri_uv_clamped && has(s, F_ATE));
+    let u = cu - 0.5;
+    let v = cv - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let use_clamp = tri_uv_clamped && has(s, F_ATE);
+    let c00 = select(ui_unpack(fetch(s, x0, y0, k)), tri_fetch(s, x0, y0, k), use_clamp);
+    let c10 = select(ui_unpack(fetch(s, x0 + 1, y0, k)), tri_fetch(s, x0 + 1, y0, k), use_clamp);
+    let c01 = select(ui_unpack(fetch(s, x0, y0 + 1, k)), tri_fetch(s, x0, y0 + 1, k), use_clamp);
+    let c11 = select(ui_unpack(fetch(s, x0 + 1, y0 + 1, k)), tri_fetch(s, x0 + 1, y0 + 1, k), use_clamp);
+    return blend4_3d(s, c00, c10, c01, c11, u - f32(x0), v - f32(y0));
+}
+
+fn mitchell_weights(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(
+        (-7.0 * f3 + 15.0 * f2 - 9.0 * f + 1.0) / 18.0,
+        (21.0 * f3 - 36.0 * f2 + 16.0) / 18.0,
+        (-21.0 * f3 + 27.0 * f2 + 9.0 * f + 1.0) / 18.0,
+        (7.0 * f3 - 6.0 * f2) / 18.0
+    );
+}
+
+fn sample_bicubic_3d(s: Setup, uin: f32, vin: f32, k: u32) -> vec4<f32> {
+    let cu = select(uin, clamp(uin, f32(tri_imin_x) + 0.5, f32(tri_imax_x) + 0.5), tri_uv_clamped && has(s, F_ATE));
+    let cv = select(vin, clamp(vin, f32(tri_imin_y) + 0.5, f32(tri_imax_y) + 0.5), tri_uv_clamped && has(s, F_ATE));
+    let u = cu - 0.5;
+    let v = cv - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let wx = mitchell_weights(u - f32(x0));
+    let wy = mitchell_weights(v - f32(y0));
+    let use_clamp = tri_uv_clamped && has(s, F_ATE);
+    let has_tcc = has(s, F_TCC);
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    var acc_w = 0.0;
+    var min_a = 256.0;
+    var max_a = 0.0;
+    for (var j = 0; j < 4; j = j + 1) {
+        let yy = y0 - 1 + j;
+        let outer_y = (j == 0 || j == 3);
+        let cy = select(yy, clamp(yy, tri_imin_y, tri_imax_y), use_clamp || (outer_y && tri_uv_clamped));
+        for (var i = 0; i < 4; i = i + 1) {
+            let xx = x0 - 1 + i;
+            let outer_x = (i == 0 || i == 3);
+            let cx = select(xx, clamp(xx, tri_imin_x, tri_imax_x), use_clamp || (outer_x && tri_uv_clamped));
+            let tex = ui_unpack(fetch(s, cx, cy, k));
+            min_a = min(min_a, tex.w);
+            max_a = max(max_a, tex.w);
+            let w = wx[i] * wy[j];
+            acc_a = acc_a + tex.w * w;
+            let rw = select(w, w * max(tex.w, 0.0), has_tcc);
+            acc_rgb = acc_rgb + tex.xyz * rw;
+            acc_w = acc_w + rw;
+        }
+    }
+    if (has_tcc && min_a < 2.0 && max_a > 2.0 && acc_w > 1e-3) {
+        return vec4<f32>(clamp(acc_rgb / acc_w, vec3<f32>(0.0), vec3<f32>(255.0)), clamp(acc_a, 0.0, 255.0));
+    }
+    return sample_bilinear_3d(s, uin, vin, k);
+}
+
+// Smooth 3D texture filter: 4x4 Mitchell-Netravali bicubic under magnification and up to 16x anisotropic multi-tap filtering at grazing angles.
+fn sample_3d_smooth(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    let lx2 = tri_dudx * tri_dudx + tri_dvdx * tri_dvdx;
+    let ly2 = tri_dudy * tri_dudy + tri_dvdy * tri_dvdy;
+    let max2 = max(lx2, ly2);
+    let min2 = min(lx2, ly2);
+    if (max2 <= 1.25) {
+        return ui_pack(sample_bicubic_3d(s, uin, vin, k));
+    }
+    let max_l = sqrt(max2);
+    let min_l = max(sqrt(min2), 0.25);
+    let aniso = clamp(max_l / min_l, 1.0, 16.0);
+    let taps = clamp(i32(ceil(aniso)), 2, 16);
+    var maj = vec2<f32>(tri_dudx, tri_dvdx);
+    if (ly2 > lx2) {
+        maj = vec2<f32>(tri_dudy, tri_dvdy);
+    }
+    let step_scale = min(max_l, f32(taps)) / max_l;
+    let step = maj * step_scale / f32(taps);
+    var acc = vec4<f32>(0.0);
+    let half_n = 0.5 * f32(taps - 1);
+    for (var i = 0; i < taps; i = i + 1) {
+        let off = (f32(i) - half_n) * step;
+        acc = acc + sample_bilinear_3d(s, uin + off.x, vin + off.y, k);
+    }
+    return ui_pack(acc / f32(taps));
+}
+
+fn ai_mip_base(s: Setup, hd_shift: u32, mip: u32) -> u32 {
+    var off = s.dec & 0x0FFFFFFFu;
+    var lw = 1u << (s.tw + hd_shift);
+    var lh = 1u << (s.th + hd_shift);
+    for (var m = 0u; m < mip; m = m + 1u) {
+        off = off + lw * lh;
+        lw = max(1u, lw >> 1u);
+        lh = max(1u, lh >> 1u);
+    }
+    return off;
+}
+
+fn ai_wrap_axis(xi: i32, size: u32, m_mode: u32, orig_mn: u32, orig_mx: u32, hd_shift: u32, mip: u32) -> u32 {
+    if (m_mode == 0u) {
+        return u32(xi) & (size - 1u);
+    }
+    if (m_mode == 1u) {
+        return u32(clamp(xi, 0, i32(size) - 1));
+    }
+    var mn = orig_mn;
+    var mx = orig_mx;
+    if (mip <= hd_shift) {
+        let sh = hd_shift - mip;
+        mn = orig_mn << sh;
+        mx = ((orig_mx + 1u) << sh) - 1u;
+    } else {
+        let sh = mip - hd_shift;
+        mn = min(size - 1u, orig_mn >> sh);
+        mx = min(size - 1u, max(mn, orig_mx >> sh));
+    }
+    return u32(wrap_coord(xi, i32(size), m_mode, mn, mx));
+}
+
+fn ai_fetch_mip(s: Setup, xi: i32, yi: i32, hd_shift: u32, mip: u32, lw: u32, lh: u32, mip_base: u32) -> vec4<f32> {
+    let ux = ai_wrap_axis(xi, lw, mode(s, 24u, 2u), s.minu, s.maxu, hd_shift, mip);
+    let uy = ai_wrap_axis(yi, lh, mode(s, 26u, 2u), s.minv, s.maxv, hd_shift, mip);
+    return ui_unpack(decoded[min(mip_base + uy * lw + ux, arrayLength(&decoded) - 1u)]);
+}
+
+fn ai_sample_mip_bilinear(s: Setup, uin: f32, vin: f32, hd_shift: u32, mip: u32) -> vec4<f32> {
+    let lw = max(1u, (1u << (s.tw + hd_shift)) >> mip);
+    let lh = max(1u, (1u << (s.th + hd_shift)) >> mip);
+    let mip_scale = f32(1u << hd_shift) / f32(1u << mip);
+    var u = uin * mip_scale;
+    var v = vin * mip_scale;
+    let use_clamp = tri_uv_clamped && has(s, F_ATE);
+    var min_xm = 0;
+    var max_xm = i32(lw) - 1;
+    var min_ym = 0;
+    var max_ym = i32(lh) - 1;
+    if (use_clamp) {
+        min_xm = i32(floor(f32(tri_imin_x) * mip_scale));
+        max_xm = max(min_xm, i32(ceil(f32(tri_imax_x + 1) * mip_scale)) - 1);
+        min_ym = i32(floor(f32(tri_imin_y) * mip_scale));
+        max_ym = max(min_ym, i32(ceil(f32(tri_imax_y + 1) * mip_scale)) - 1);
+        u = clamp(u, f32(min_xm) + 0.5, f32(max_xm) + 0.5);
+        v = clamp(v, f32(min_ym) + 0.5, f32(max_ym) + 0.5);
+    }
+    let mip_base = ai_mip_base(s, hd_shift, mip);
+    if (!has(s, F_BILINEAR)) {
+        var xi = i32(floor(u));
+        var yi = i32(floor(v));
+        if (use_clamp) {
+            xi = clamp(xi, min_xm, max_xm);
+            yi = clamp(yi, min_ym, max_ym);
+        }
+        return ai_fetch_mip(s, xi, yi, hd_shift, mip, lw, lh, mip_base);
+    }
+    let uf = u - 0.5;
+    let vf = v - 0.5;
+    let x0 = i32(floor(uf));
+    let y0 = i32(floor(vf));
+    var x1 = x0 + 1;
+    var y1 = y0 + 1;
+    var xc0 = x0;
+    var yc0 = y0;
+    if (use_clamp) {
+        xc0 = clamp(x0, min_xm, max_xm);
+        x1 = clamp(x1, min_xm, max_xm);
+        yc0 = clamp(y0, min_ym, max_ym);
+        y1 = clamp(y1, min_ym, max_ym);
+    }
+    let c00 = ai_fetch_mip(s, xc0, yc0, hd_shift, mip, lw, lh, mip_base);
+    let c10 = ai_fetch_mip(s, x1, yc0, hd_shift, mip, lw, lh, mip_base);
+    let c01 = ai_fetch_mip(s, xc0, y1, hd_shift, mip, lw, lh, mip_base);
+    let c11 = ai_fetch_mip(s, x1, y1, hd_shift, mip, lw, lh, mip_base);
+    return blend4_3d(s, c00, c10, c01, c11, uf - f32(x0), vf - f32(y0));
+}
+
+fn ai_sample_trilinear(s: Setup, uin: f32, vin: f32, hd_shift: u32, m0: u32, m1: u32, lf: f32) -> vec4<f32> {
+    let c0 = ai_sample_mip_bilinear(s, uin, vin, hd_shift, m0);
+    if (m0 == m1 || lf <= 0.001) {
+        return c0;
+    }
+    let c1 = ai_sample_mip_bilinear(s, uin, vin, hd_shift, m1);
+    return lerp4(c0, c1, lf);
+}
+
+fn lanczos2_w(x: f32) -> f32 {
+    let ax = abs(x);
+    if (ax < 1e-4) {
+        return 1.0;
+    }
+    if (ax >= 2.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * ax;
+    return (sin(px) * sin(px * 0.5)) / (px * px * 0.5);
+}
+
+fn sample_ai_2d_lanczos(s: Setup, uin: f32, vin: f32, hd_shift: u32) -> u32 {
+    let lw = 1u << (s.tw + hd_shift);
+    let lh = 1u << (s.th + hd_shift);
+    let scale_f = f32(1u << hd_shift);
+    let min_x = clamp(i32(floor(f32(ui_imin_x) * scale_f)), 0, i32(lw) - 1);
+    let max_x = clamp(i32(ceil(f32(ui_imax_x + 1) * scale_f)) - 1, min_x, i32(lw) - 1);
+    let min_y = clamp(i32(floor(f32(ui_imin_y) * scale_f)), 0, i32(lh) - 1);
+    let max_y = clamp(i32(ceil(f32(ui_imax_y + 1) * scale_f)) - 1, min_y, i32(lh) - 1);
+    let cu = clamp(uin * scale_f, f32(min_x) + 0.5, f32(max_x) + 0.5) - 0.5;
+    let cv = clamp(vin * scale_f, f32(min_y) + 0.5, f32(max_y) + 0.5) - 0.5;
+    let x0 = i32(floor(cu));
+    let y0 = i32(floor(cv));
+    let fx = cu - f32(x0);
+    let fy = cv - f32(y0);
+    let wx = vec4<f32>(lanczos2_w(fx + 1.0), lanczos2_w(fx), lanczos2_w(1.0 - fx), lanczos2_w(2.0 - fx));
+    let wy = vec4<f32>(lanczos2_w(fy + 1.0), lanczos2_w(fy), lanczos2_w(1.0 - fy), lanczos2_w(2.0 - fy));
+    let mip_base = s.dec & 0x0FFFFFFFu;
+    let max_idx = arrayLength(&decoded) - 1u;
+    let has_tcc = has(s, F_TCC);
+    var acc_rgb = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    var acc_w = 0.0;
+    var w_sum = 0.0;
+    var urgb = vec3<f32>(0.0);
+    for (var j = 0; j < 4; j = j + 1) {
+        let sy = u32(clamp(y0 - 1 + j, min_y, max_y));
+        for (var i = 0; i < 4; i = i + 1) {
+            let sx = u32(clamp(x0 - 1 + i, min_x, max_x));
+            let tex = ui_unpack(decoded[min(mip_base + sy * lw + sx, max_idx)]);
+            let w = wx[i] * wy[j];
+            w_sum = w_sum + w;
+            acc_a = acc_a + tex.w * w;
+            urgb = urgb + tex.xyz * w;
+            let rw = select(w, w * max(tex.w, 0.0), has_tcc);
+            acc_rgb = acc_rgb + tex.xyz * rw;
+            acc_w = acc_w + rw;
+        }
+    }
+    let norm_a = select(acc_a, acc_a / w_sum, abs(w_sum) > 1e-4);
+    let out_rgb = select(urgb / max(w_sum, 1e-4), acc_rgb / acc_w, acc_w > 1e-3);
+    return ui_pack(vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(255.0)), clamp(norm_a, 0.0, 255.0)));
+}
+
+fn sample_ai_4x(s: Setup, uin: f32, vin: f32) -> u32 {
+    let hd_shift = (s.dec >> 28u) & 7u;
+    if (ui_uv_clamped) {
+        return sample_ai_2d_lanczos(s, uin, vin, hd_shift);
+    }
+    let scale_f = f32(1u << hd_shift);
+    let lx2 = (tri_dudx * tri_dudx + tri_dvdx * tri_dvdx) * scale_f * scale_f;
+    let ly2 = (tri_dudy * tri_dudy + tri_dvdy * tri_dvdy) * scale_f * scale_f;
+    let max2 = max(lx2, ly2);
+    let min2 = min(lx2, ly2);
+    let max_mip = min(s.tw, s.th) + hd_shift;
+    if (max2 <= 1.25) {
+        return ui_pack(ai_sample_mip_bilinear(s, uin, vin, hd_shift, 0u));
+    }
+    let max_l = sqrt(max2);
+    let min_l = max(sqrt(min2), 0.25);
+    let aniso = clamp(max_l / min_l, 1.0, 16.0);
+    let lod_base = max(min2, (max_l / aniso) * (max_l / aniso));
+    let lod = clamp(0.5 * log2(max(lod_base, 1.0)), 0.0, f32(max_mip));
+    let m0 = u32(floor(lod));
+    let m1 = min(m0 + 1u, max_mip);
+    let lf = lod - f32(m0);
+    if (aniso <= 1.15) {
+        return ui_pack(ai_sample_trilinear(s, uin, vin, hd_shift, m0, m1, lf));
+    }
+    let taps = clamp(i32(ceil(aniso)), 2, 16);
+    var maj = vec2<f32>(tri_dudx, tri_dvdx);
+    if (ly2 > lx2) {
+        maj = vec2<f32>(tri_dudy, tri_dvdy);
+    }
+    let step_scale = min(max_l, f32(taps)) / max_l;
+    let step = maj * step_scale / f32(taps);
+    var acc = vec4<f32>(0.0);
+    let half_n = 0.5 * f32(taps - 1);
+    for (var i = 0; i < taps; i = i + 1) {
+        let off = (f32(i) - half_n) * step;
+        acc = acc + ai_sample_trilinear(s, uin + off.x, vin + off.y, hd_shift, m0, m1, lf);
+    }
+    return ui_pack(acc / f32(taps));
+}
+
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
@@ -926,6 +1425,9 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     if (s.dec != 0xFFFFFFFFu) {
         let hd_shift = (s.dec >> 28u) & 7u;
         if (hd_shift > 0u) {
+            if ((s.dec & 0x80000000u) != 0u) {
+                return sample_ai_4x(s, uin, vin);
+            }
             let scale_f = f32(1u << hd_shift);
             let uhd = uin * scale_f;
             let vhd = vin * scale_f;
@@ -942,6 +1444,12 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
             let yb = texel_y_hd(s, y0 + 1, hd_shift);
             return blend4(fetch_at(s, xa, ya, k), fetch_at(s, xb, ya, k), fetch_at(s, xa, yb, k), fetch_at(s, xb, yb, k), u - f32(x0), v - f32(y0));
         }
+    }
+    if (ui_smooth && SCALE > 1u) {
+        return sample_ui_smooth(s, uin, vin, k);
+    }
+    if (smooth_3d && SCALE > 1u && !upscaled_source) {
+        return sample_3d_smooth(s, uin, vin, k);
     }
     if (!has(s, F_BILINEAR)) {
         return fetch(s, i32(floor(uin)), i32(floor(vin)), k);
@@ -1082,6 +1590,15 @@ fn read_frame(s: Setup, l: Loc, k: u32) -> u32 {
             return raw | 0x80000000u;
         }
         case 0x02u, 0x0Au {
+            if (true_color_enabled) {
+                let idx = hd_color_idx(l, k);
+                if (idx < arrayLength(&hd_color)) {
+                    let c32 = hd_color[idx];
+                    if (pack16(c32) == raw) {
+                        return c32;
+                    }
+                }
+            }
             var a = 0u;
             if ((raw & 0x8000u) != 0u) {
                 a = 0x80000000u;
@@ -1110,7 +1627,27 @@ fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
             if ((mask & 0x80000000u) != 0u) {
                 m16 = m16 | 0x8000u;
             }
-            store_diff(l, k, old, (pack16(c) & ~m16) | (old & m16));
+            let v16 = (pack16(c) & ~m16) | (old & m16);
+            if (true_color_enabled) {
+                let idx = hd_color_idx(l, k);
+                if (idx < arrayLength(&hd_color)) {
+                    var c32 = c;
+                    let m32 = mask | ((mask >> 5u) & 0x00070707u);
+                    if (m32 != 0u) {
+                        var prev32 = hd_color[idx];
+                        if (pack16(prev32) != old) {
+                            var pa = 0u;
+                            if ((old & 0x8000u) != 0u) {
+                                pa = 0x80000000u;
+                            }
+                            prev32 = ((old & 0x1Fu) << 3u) | (((old >> 5u) & 0x1Fu) << 11u) | (((old >> 10u) & 0x1Fu) << 19u) | pa;
+                        }
+                        c32 = (c & ~m32) | (prev32 & m32);
+                    }
+                    hd_color[idx] = c32;
+                }
+            }
+            store_diff(l, k, old, v16);
         }
         case 0x01u {
             let l32 = Loc(l.word, 0u, 0xFFFFFFFFu);
@@ -1193,9 +1730,9 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         }
     }
 
-    var r = i32(at.r);
-    var g = i32(at.g);
-    var b = i32(at.b);
+    var r = select(i32(at.r), i32(round(at.r)), true_color_enabled);
+    var g = select(i32(at.g), i32(round(at.g)), true_color_enabled);
+    var b = select(i32(at.b), i32(round(at.b)), true_color_enabled);
     var a = i32(at.a);
     if (has(s, F_TME)) {
         var u: f32;
@@ -1256,11 +1793,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         let tb = i32((t >> 16u) & 0xFFu);
         let ta = i32(t >> 24u);
         let tcc = has(s, F_TCC);
+        let tbias = select(0, 64, true_color_enabled);
         switch mode(s, 20u, 2u) {
             case 0u {
-                r = clamp255((tr * r) >> 7u);
-                g = clamp255((tg * g) >> 7u);
-                b = clamp255((tb * b) >> 7u);
+                r = clamp255((tr * r + tbias) >> 7u);
+                g = clamp255((tg * g + tbias) >> 7u);
+                b = clamp255((tb * b + tbias) >> 7u);
                 if (tcc) {
                     a = clamp255((ta * a) >> 7u);
                 }
@@ -1274,17 +1812,17 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                 }
             }
             case 2u {
-                r = clamp255(((tr * r) >> 7u) + a);
-                g = clamp255(((tg * g) >> 7u) + a);
-                b = clamp255(((tb * b) >> 7u) + a);
+                r = clamp255(((tr * r + tbias) >> 7u) + a);
+                g = clamp255(((tg * g + tbias) >> 7u) + a);
+                b = clamp255(((tb * b + tbias) >> 7u) + a);
                 if (tcc) {
                     a = clamp255(ta + a);
                 }
             }
             default {
-                r = clamp255(((tr * r) >> 7u) + a);
-                g = clamp255(((tg * g) >> 7u) + a);
-                b = clamp255(((tb * b) >> 7u) + a);
+                r = clamp255(((tr * r + tbias) >> 7u) + a);
+                g = clamp255(((tg * g + tbias) >> 7u) + a);
+                b = clamp255(((tb * b + tbias) >> 7u) + a);
                 if (tcc) {
                     a = ta;
                 }
@@ -1296,9 +1834,10 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         let fr = i32(s.fogcol & 0xFFu);
         let fg = i32((s.fogcol >> 8u) & 0xFFu);
         let fb = i32((s.fogcol >> 16u) & 0xFFu);
-        r = (f * r + (255 - f) * fr) >> 8u;
-        g = (f * g + (255 - f) * fg) >> 8u;
-        b = (f * b + (255 - f) * fb) >> 8u;
+        let fbias = select(0, 128, true_color_enabled);
+        r = (f * r + (255 - f) * fr + fbias) >> 8u;
+        g = (f * g + (255 - f) * fg + fbias) >> 8u;
+        b = (f * b + (255 - f) * fb + fbias) >> 8u;
     }
 
     var write_fb = true;
@@ -1389,7 +1928,12 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             } else if (bd == 1u) {
                 dv = cd;
             }
-            var o = (((av - bv) * cc) >> vec3<u32>(7u)) + dv;
+            let prod = (av - bv) * cc;
+            var o = (prod >> vec3<u32>(7u)) + dv;
+            if (true_color_enabled) {
+                let adj = vec3<i32>(select(-63, 64, prod.x >= 0), select(-63, 64, prod.y >= 0), select(-63, 64, prod.z >= 0));
+                o = ((prod + adj) / vec3<i32>(128)) + dv;
+            }
             if (colclamp) {
                 o = clamp(o, vec3<i32>(0), vec3<i32>(255));
             } else {
@@ -1402,6 +1946,18 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
             r = r & 0xFF;
             g = g & 0xFF;
             b = b & 0xFF;
+        }
+        if (!true_color_enabled && has(s, F_DTHE) && (s.fpsm == PSMCT16 || s.fpsm == PSMCT16S)) {
+            let d = dimx_offset(ux, uy);
+            if (colclamp) {
+                r = clamp255(r + d);
+                g = clamp255(g + d);
+                b = clamp255(b + d);
+            } else {
+                r = (r + d) & 0xFF;
+                g = (g + d) & 0xFF;
+                b = (b + d) & 0xFF;
+            }
         }
         var out_a = u32(a & 0xFF);
         if (has(s, F_FBA)) {
@@ -1453,6 +2009,15 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     // word 1: the kind of shape in the low byte, bit 8 when the texture is an upscaled picture the GS drew (gpu.cpp, kUpscaledSource)
     let kind = data[p + 1u] & 0xFFu;
     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
+    ui_smooth = hd_ui_enabled && (data[p + 1u] & 0x200u) != 0u;
+    ui_uv_clamped = false;
+    smooth_3d = hd_3d_enabled && (data[p + 1u] & 0x400u) != 0u;
+    let is_ai_tex = s.dec != 0xFFFFFFFFu && (s.dec & 0x80000000u) != 0u && ((s.dec >> 28u) & 7u) > 0u;
+    tri_dudx = 0.0;
+    tri_dvdx = 0.0;
+    tri_dudy = 0.0;
+    tri_dvdy = 0.0;
+    tri_uv_clamped = false;
     var at: Attr;
     sharp_sprite = false;
     switch kind {
@@ -1529,8 +2094,66 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let t0 = vertex_tex(p, 0u);
             let t1 = vertex_tex(p, 1u);
             let t2 = vertex_tex(p, 2u);
+            if (ui_smooth && has(s, F_TME)) {
+                if (has(s, F_FST)) {
+                    ui_set_uv_bounds(s, min(t0.x, min(t1.x, t2.x)), max(t0.x, max(t1.x, t2.x)), min(t0.y, min(t1.y, t2.y)), max(t0.y, max(t1.y, t2.y)));
+                } else {
+                    let q0 = select(t0.z, 1.0, t0.z == 0.0);
+                    let q1 = select(t1.z, 1.0, t1.z == 0.0);
+                    let q2 = select(t2.z, 1.0, t2.z == 0.0);
+                    let uu0 = t0.x / q0;
+                    let uu1 = t1.x / q1;
+                    let uu2 = t2.x / q2;
+                    let vv0 = t0.y / q0;
+                    let vv1 = t1.y / q1;
+                    let vv2 = t2.y / q2;
+                    ui_set_uv_bounds(s, min(uu0, min(uu1, uu2)), max(uu0, max(uu1, uu2)), min(vv0, min(vv1, vv2)), max(vv0, max(vv1, vv2)));
+                }
+            }
             var t = weighted4(t0, t1, t2, w0, w1, w2);
             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
+            if ((smooth_3d || is_ai_tex) && has(s, F_TME)) {
+                let dw0dx = (y1 - y2) * inv;
+                let dw1dx = (y2 - y0) * inv;
+                let dw2dx = (y0 - y1) * inv;
+                let dw0dy = (x2 - x1) * inv;
+                let dw1dy = (x0 - x2) * inv;
+                let dw2dy = (x1 - x0) * inv;
+                let inv_s = 1.0 / f32(max(SCALE, 1u));
+                if (has(s, F_FST)) {
+                    tri_set_uv_bounds(s, min(t0.x, min(t1.x, t2.x)), max(t0.x, max(t1.x, t2.x)), min(t0.y, min(t1.y, t2.y)), max(t0.y, max(t1.y, t2.y)));
+                    let kscale = (1.0 / 16.0) * inv_s;
+                    tri_dudx = (t0.x * dw0dx + t1.x * dw1dx + t2.x * dw2dx) * kscale;
+                    tri_dvdx = (t0.y * dw0dx + t1.y * dw1dx + t2.y * dw2dx) * kscale;
+                    tri_dudy = (t0.x * dw0dy + t1.x * dw1dy + t2.x * dw2dy) * kscale;
+                    tri_dvdy = (t0.y * dw0dy + t1.y * dw1dy + t2.y * dw2dy) * kscale;
+                } else {
+                    let q0 = select(t0.z, 1.0, t0.z == 0.0);
+                    let q1 = select(t1.z, 1.0, t1.z == 0.0);
+                    let q2 = select(t2.z, 1.0, t2.z == 0.0);
+                    let uu0 = t0.x / q0;
+                    let uu1 = t1.x / q1;
+                    let uu2 = t2.x / q2;
+                    let vv0 = t0.y / q0;
+                    let vv1 = t1.y / q1;
+                    let vv2 = t2.y / q2;
+                    tri_set_uv_bounds(s, min(uu0, min(uu1, uu2)), max(uu0, max(uu1, uu2)), min(vv0, min(vv1, vv2)), max(vv0, max(vv1, vv2)));
+                    let qcur = select(t.z, 1.0, abs(t.z) < 1e-6);
+                    let invq2 = 1.0 / (qcur * qcur);
+                    let dSdx = t0.x * dw0dx + t1.x * dw1dx + t2.x * dw2dx;
+                    let dTdx = t0.y * dw0dx + t1.y * dw1dx + t2.y * dw2dx;
+                    let dQdx = t0.z * dw0dx + t1.z * dw1dx + t2.z * dw2dx;
+                    let dSdy = t0.x * dw0dy + t1.x * dw1dy + t2.x * dw2dy;
+                    let dTdy = t0.y * dw0dy + t1.y * dw1dy + t2.y * dw2dy;
+                    let dQdy = t0.z * dw0dy + t1.z * dw1dy + t2.z * dw2dy;
+                    let tw_f = f32(1u << s.tw) * invq2 * inv_s;
+                    let th_f = f32(1u << s.th) * invq2 * inv_s;
+                    tri_dudx = (dSdx * qcur - t.x * dQdx) * tw_f;
+                    tri_dvdx = (dTdx * qcur - t.y * dQdx) * th_f;
+                    tri_dudy = (dSdy * qcur - t.x * dQdy) * tw_f;
+                    tri_dvdy = (dTdy * qcur - t.y * dQdy) * th_f;
+                }
+            }
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, z_at(p, sum2(fat(p + 25u), fat(p + 26u), w1, w2)));
         }
         case 1u {
@@ -1565,11 +2188,16 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let is_hd_override = s.dec != 0xFFFFFFFFu && ((s.dec >> 28u) & 7u) > 0u;
             let direct = s.tpsm == 0x00u || s.tpsm == 0x01u || s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm >= 0x30u;
             // (a bilinear read of an upscaled picture is exact one to one by itself: snapped, all its samples would read the same spot)
-            let point = has(s, F_TME) && !is_hd_override && (!has(s, F_BILINEAR) || (direct && !upscaled_source)) && !mip_levels(s);
+            let point = !ui_smooth && has(s, F_TME) && !is_hd_override && (!has(s, F_BILINEAR) || (direct && !upscaled_source)) && !mip_levels(s);
             let near_x = abs(abs(du) - abs(dx)) <= abs(dx) * 0.05;
             let near_y = abs(abs(dv) - abs(dy)) <= abs(dy) * 0.05;
             let exact = abs(du) >= abs(dx) * 0.999 && abs(dv) >= abs(dy) * 0.999;
             rt_copy = SCALE > 1u && has(s, F_TME) && direct && s.dec == 0xFFFFFFFFu && near_x && near_y && !exact;
+            if (ui_smooth && has(s, F_TME)) {
+                let qb = select(b.z, 1.0, b.z == 0.0);
+                let invq = select(1.0 / qb, 1.0, has(s, F_FST));
+                ui_set_uv_bounds(s, a.x * invq, b.x * invq, a.y * invq, b.y * invq);
+            }
             if (point && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
@@ -1722,6 +2350,11 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     snapshot_run = prm(8u);
     snapshot_inv = 1.0 / f32(snapshot_stride);
     let mips = prm(9u);
+    hd_ui_enabled = prm(10u) != 0u;
+    true_color_enabled = prm(11u) != 0u;
+    dither_lo = prm(12u);
+    dither_hi = prm(13u);
+    hd_3d_enabled = prm(14u) != 0u;
     var last_setup = 0xFFFFFFFFu;
     var s: Setup;
     for (var i = 0u; i < count; i = i + 1u) {

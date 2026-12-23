@@ -21,6 +21,8 @@ constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;  // kHang: only
 constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has not answered in this time is dropped (the game hangs)
 
 std::atomic<unsigned> g_requests{0};
+std::atomic<int> g_save_slot{0};
+std::atomic<int> g_load_slot{0};
 std::atomic<std::int64_t> g_asked_at{0};         // when the oldest unanswered request was made
 const Clock::time_point g_started = Clock::now();
 std::size_t g_size_hint = 48u << 20;             // size of the last state, so the next one does not grow its buffer step by step
@@ -586,6 +588,7 @@ std::string card_note(const fs::path &state_file) {
 }
 
 void save() {
+    const int slot = g_save_slot.exchange(0);
     const fs::path dir = states_dir();
     std::error_code error;
     fs::create_directories(dir, error);
@@ -606,36 +609,48 @@ void save() {
     case Serialized::done: break;
     }
     g_tries[0] = 0;
-    const std::string name = unique_name(dir, "quick_" + stamp() + "_" + frame_text());
+    const std::string name = slot > 0 ? ("slot_" + std::to_string(slot)) : unique_name(dir, "quick_" + stamp() + "_" + frame_text());
     std::vector<std::uint8_t> card;
     const bool has_card = memory_card_image(card, true);
     const fs::path file = dir / (name + ".state");
     record_for_state(file, CardAt::state);  // the pad recording of the time after this save; its card is the copy beside the save
-    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card]() {
+    const std::string ok_msg = slot > 0 ? ("Saved Slot " + std::to_string(slot)) : "Saved (F5)";
+    worker().post([file, bytes = std::move(w.out), card = std::move(card), has_card, slot, ok_msg]() {
         std::string why;
         if (!write_whole(file, bytes.data(), bytes.size(), why)) {
             notice(4, "Could not save (F5): " + why);
             return;
         }
         if (has_card && !write_whole(with_suffix(file, ".ps2"), card.data(), card.size(), why)) std::fprintf(stderr, "[keys] the card copy was not written: %s\n", why.c_str());
-        prune();
+        if (slot == 0) prune();
         std::fprintf(stderr, "[state] quick save %s (%s)\n", os::utf8(file).c_str(), megabytes(bytes.size()).c_str());
-        notice(1, "Saved (F5)");
+        notice(1, ok_msg);
     });
 }
 
 // The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
 void load() {
+    const int slot = g_load_slot.exchange(0);
     worker().drain(10000);  // a save made a moment ago must be in the folder
-    const std::vector<fs::path> all = quick_states();
-    if (all.empty()) {
-        notice(4, "No quick save yet. Press F5 to make one.");
-        return;
+    fs::path file;
+    if (slot > 0) {
+        file = states_dir() / ("slot_" + std::to_string(slot) + ".state");
+        std::error_code ec;
+        if (!fs::exists(file, ec)) {
+            notice(4, "Save Slot " + std::to_string(slot) + " is empty");
+            return;
+        }
+    } else {
+        const std::vector<fs::path> all = quick_states();
+        if (all.empty()) {
+            notice(4, "No quick save yet. Press F5 to make one.");
+            return;
+        }
+        file = all.back();
     }
-    const fs::path file = all.back();
     std::vector<std::uint8_t> data;
     if (!read_whole(file, data) || !looks_like_state(data)) {
-        notice(4, "The newest quick save cannot be used: " + os::utf8(file.filename()));
+        notice(4, "Quick save cannot be used: " + os::utf8(file.filename()));
         return;
     }
     // What the machine is now, so a load that fails half way (a bug, not a damaged file: that was checked above) can be undone.
@@ -662,7 +677,8 @@ void load() {
     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
     const std::string note = card_note(file);
-    notice(2, note.empty() ? "Loaded (F8)" : "Loaded (F8) - " + note);
+    const std::string prefix = slot > 0 ? ("Loaded Slot " + std::to_string(slot)) : "Loaded (F8)";
+    notice(2, note.empty() ? prefix : prefix + " - " + note);
 }
 
 // ---- the picture of a report ----
@@ -1068,11 +1084,18 @@ bool replay_begin() {
 }
 
 void quick_request(QuickKey key) {
+    quick_request_slot(key, 0);
+}
+
+void quick_request_slot(QuickKey key, int slot) {
     unsigned bit = quick::kSave;
-    const char *text = "Saving (F5)...";
-    if (key == QuickKey::load) {
+    std::string text = slot > 0 ? ("Saving Slot " + std::to_string(slot) + "...") : "Saving (F5)...";
+    if (key == QuickKey::save) {
+        quick::g_save_slot.store(slot);
+    } else if (key == QuickKey::load) {
         bit = quick::kLoad;
-        text = "Loading (F8)...";
+        quick::g_load_slot.store(slot);
+        text = slot > 0 ? ("Loading Slot " + std::to_string(slot) + "...") : "Loading (F8)...";
     } else if (key == QuickKey::report) {
         bit = quick::kReport;
         text = "Writing a report (F9)...";

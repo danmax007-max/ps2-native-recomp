@@ -627,8 +627,12 @@ bool run_command() {
         g_dump_pos = g_bit / 8;
         return true;
     case kIdec:
+        if (ps2::g_opening_fmv_reading.load(std::memory_order_relaxed))
+            ps2::g_opening_fmv_active.store(true, std::memory_order_relaxed);
         return run_idec();
     case kBdec: {
+        if (ps2::g_opening_fmv_reading.load(std::memory_order_relaxed))
+            ps2::g_opening_fmv_active.store(true, std::memory_order_relaxed);
         const bool ok = atomic([&] {
             skip(cmd & 0x3Fu);
             std::int16_t raw[384];
@@ -671,7 +675,10 @@ bool run_command() {
         // command's result will be taken from, ECD is set at once: the command itself may then wait for bits behind the end of the
         // last film, which nothing sends (the stream ends with the code).
         for (const std::size_t at : {g_bit, g_bit + (cmd & 0x3Fu)})
-            if (g_in.size() * 8 >= at + 32 && bits_at(at, 32) == 0x1B7u) g_ctrl |= kEcd;
+            if (g_in.size() * 8 >= at + 32 && bits_at(at, 32) == 0x1B7u) {
+                g_ctrl |= kEcd;
+                ps2::g_opening_fmv_active.store(false, std::memory_order_relaxed);
+            }
         const bool ok = atomic([&] {
             skip(cmd & 0x3Fu);
             g_result = peek(32);
@@ -703,6 +710,8 @@ bool run_command() {
         return true;
     }
     case kCsc:
+        if (ps2::g_opening_fmv_reading.load(std::memory_order_relaxed))
+            ps2::g_opening_fmv_active.store(true, std::memory_order_relaxed);
         dump_bits_to((g_bit + 7) / 8);
         g_csc_active = true;
         while (g_count) {

@@ -10,6 +10,9 @@
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
 #include "window.hpp"
+#ifdef __APPLE__
+#include "LauncherWindow.hpp"
+#endif
 #endif
 #ifdef PS2_PROFILE
 #include "profile.hpp"
@@ -53,6 +56,9 @@
 #else
 #include <cerrno>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #ifdef __GLIBC__
 #include <execinfo.h>
 #endif
@@ -113,7 +119,7 @@ int usage() {
                  "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
-                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
+                 "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen] [--no-launcher]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
@@ -681,14 +687,97 @@ int main(int argc, char **argv) {
         argv = utf8_argv.data();
     }
 #endif
+#ifdef __APPLE__
+    // Filter out macOS LaunchServices -psn_* process serial number arguments when opened via Finder/open(1).
+    std::vector<char *> clean_argv;
+    clean_argv.reserve(static_cast<std::size_t>(argc) + 1);
+    clean_argv.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strncmp(argv[i], "-psn_", 5) != 0) clean_argv.push_back(argv[i]);
+    }
+    clean_argv.push_back(nullptr);
+    argc = static_cast<int>(clean_argv.size()) - 1;
+    argv = clean_argv.data();
+
+    // Detect standalone .app bundle layout: Contents/MacOS/<bin> + Contents/Resources/disc/disc_manifest.tsv
+    std::filesystem::path app_resources_dir;
+    std::filesystem::path app_support_dir;
+    bool use_app_bundle = false;
+    {
+        char exe_buf[4096];
+        std::uint32_t exe_sz = sizeof(exe_buf);
+        if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
+            std::error_code ec;
+            const std::filesystem::path exe_path = std::filesystem::weakly_canonical(ps2::os::path(exe_buf), ec);
+            const std::filesystem::path res_dir = exe_path.parent_path().parent_path() / "Resources";
+            if (std::filesystem::is_regular_file(res_dir / "disc" / "disc_manifest.tsv", ec)) {
+                app_resources_dir = res_dir;
+                if (argc < 2 || argv[1][0] == '-') {
+                    use_app_bundle = true;
+                    const char *home = std::getenv("HOME");
+                    app_support_dir = (home ? ps2::os::path(home) : std::filesystem::temp_directory_path(ec))
+                                      / "Library" / "Application Support" / "SuikodenIII";
+                    std::filesystem::create_directories(app_support_dir / "memcards", ec);
+                    std::filesystem::create_directories(app_support_dir / "states", ec);
+                    std::filesystem::create_directories(app_support_dir / "ee-live", ec);
+                    std::filesystem::create_directories(app_support_dir / "vu1-live", ec);
+
+                    // Pre-seed precompiled ee-live overlays from Contents/Resources/ee-live if present.
+                    const std::filesystem::path bundled_ee = res_dir / "ee-live";
+                    if (std::filesystem::is_directory(bundled_ee, ec)) {
+                        for (const auto &entry : std::filesystem::directory_iterator(bundled_ee, ec)) {
+                            if (!entry.is_regular_file(ec)) continue;
+                            const std::filesystem::path dst = app_support_dir / "ee-live" / entry.path().filename();
+                            if (!std::filesystem::exists(dst, ec)) {
+                                std::filesystem::copy_file(entry.path(), dst, std::filesystem::copy_options::skip_existing, ec);
+                            }
+                        }
+                    }
+
+                    // Default to 4x (4K) scale unless keys.ini explicitly specifies a user-chosen scale or PS2_SCALE is set.
+                    const std::filesystem::path keys_ini = app_support_dir / "keys.ini";
+                    bool has_custom_scale = false;
+                    if (std::FILE *kf = ps2::os::open(ps2::os::utf8(keys_ini), "rb")) {
+                        char kbuf[512];
+                        while (std::fgets(kbuf, sizeof(kbuf), kf)) {
+                            const char *p = kbuf;
+                            while (*p == ' ' || *p == '\t') ++p;
+                            if (std::strncmp(p, "scale", 5) == 0 && (p[5] == ' ' || p[5] == '\t' || p[5] == '=')) {
+                                has_custom_scale = true;
+                                break;
+                            }
+                        }
+                        std::fclose(kf);
+                    }
+                    if (!has_custom_scale && ps2::os::env("PS2_SCALE").empty()) {
+                        ps2::os::set_env("PS2_SCALE", "4");
+                    }
+                    if (ps2::os::env("PS2_WINDOW_TITLE").empty()) {
+                        ps2::os::set_env("PS2_WINDOW_TITLE", "Suikoden III");
+                    }
+                }
+            }
+        }
+    }
+#else
+    constexpr bool use_app_bundle = false;
+#endif
+
     // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
-    const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
-    if (argc < 2 && !use_self_bundle) return usage();
-    const bool from_disc = use_self_bundle || argv[1][0] == '-';
+    const bool use_self_bundle = !use_app_bundle && (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
+    if (argc < 2 && !use_self_bundle && !use_app_bundle) return usage();
+    const bool from_disc = use_app_bundle || use_self_bundle || argv[1][0] == '-';
     std::string program = from_disc ? std::string() : argv[1];
-    if (use_self_bundle) {
+    if (use_app_bundle) {
+#ifdef __APPLE__
+        ps2::g_options.disc_path = ps2::os::utf8(app_resources_dir / "disc");
+        ps2::g_options.memcard_path = ps2::os::utf8(app_support_dir / "memcards" / "SuikodenIII.ps2");
+        ps2::g_options.quick_dir = ps2::os::utf8(app_support_dir);
+        ps2::g_options.widescreen = true;
+#endif
+    } else if (use_self_bundle) {
         const std::string saves_dir = ps2::disc::bundle_writable_data_dir();
         ps2::g_options.disc_path = ps2::disc::kBundleSentinel;
         if (!saves_dir.empty()) {
@@ -717,12 +806,12 @@ int main(int argc, char **argv) {
         }
         // A packed game started without --frames plays in a window (below), so it keeps a log file like one: a double-click leaves one
         // in saves/logs (contributed with the single-file pack)
-        if (use_self_bundle && !has_max_frames) window_run = true;
+        if ((use_self_bundle || use_app_bundle) && !has_max_frames) window_run = true;
         if (!from_disc) ps2::g_options.program_path = argv[1];
         // The log goes where the quick saves go (the memory card's folder, else the game folder), so the game folder must be known
         // by now, as it is later. An image-only start has no program path yet: its folder stands in for it, as below.
-        ps2::g_options.game_dir = use_self_bundle ? ps2::g_options.quick_dir
-                                                  : ps2::os::utf8(find_game_dir(from_disc ? early_disc : argv[1], early_disc, early_game_dir).lexically_normal());
+        ps2::g_options.game_dir = (use_self_bundle || use_app_bundle) ? ps2::g_options.quick_dir
+                                                                      : ps2::os::utf8(find_game_dir(from_disc ? early_disc : argv[1], early_disc, early_game_dir).lexically_normal());
         // PS2_NO_LOG_COPY=1 leaves the log alone (no memory copy, no file): the way back if the pipe is ever in the way
         if (window_run && ps2::os::env("PS2_NO_LOG_COPY").empty() && g_log.start(ps2::os::path(ps2::quick_folder("logs")))) {
             ps2::g_options.recent_log = [](std::size_t lines) { return g_log.tail(lines); };
@@ -746,6 +835,9 @@ int main(int argc, char **argv) {
     [[maybe_unused]] bool window = false, fullscreen = false;
     std::string load_path, given_game_dir;
     bool no_record = false;
+    bool has_frames_arg = false;
+    bool has_press_arg = false;
+    bool no_launcher = false;
     ps2::g_options.disc_program = from_disc;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -754,7 +846,7 @@ int main(int argc, char **argv) {
     for (int i = from_disc ? 1 : 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--arg" && i + 1 < argc) args.push_back(argv[++i]);
-        else if (a == "--frames" && i + 1 < argc) ps2::g_options.max_frames = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--frames" && i + 1 < argc) { ps2::g_options.max_frames = std::strtoull(argv[++i], nullptr, 10); has_frames_arg = true; }
         else if (a == "--ntsc" || a == "--pal") {
             ps2::g_options.pal = a == "--pal";
             ps2::g_options.rate_forced = true;
@@ -783,6 +875,7 @@ int main(int argc, char **argv) {
             ps2::Press press;
             if (!ps2::parse_press(argv[++i], press)) return usage();
             ps2::g_options.presses.push_back(press);
+            has_press_arg = true;
         }
         else if (a == "--axis" && i + 1 < argc) {
             ps2::AxisPress press;
@@ -793,6 +886,7 @@ int main(int argc, char **argv) {
         else if (a == "--window") window = true;
         else if (a == "--fullscreen") window = fullscreen = true;
 #endif
+        else if (a == "--no-launcher") no_launcher = true;
         else if (a == "--frame-every" && i + 1 < argc) ps2::g_options.frame_every = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--save-state" && i + 1 < argc) {
             const std::string spec = argv[++i];
@@ -810,8 +904,57 @@ int main(int argc, char **argv) {
         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
         else return usage();
     }
+    if (const std::string s = ps2::os::env("PS2_60FPS"); !s.empty())
+        ps2::g_options.fps_60_mode = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_AI_TEX"); !s.empty())
+        ps2::g_options.hd_ai_textures = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_AI_ENV"); !s.empty())
+        ps2::g_options.hd_ai_environments = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_AI_2D"); !s.empty())
+        ps2::g_options.hd_ai_portraits = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_AI_VFX"); !s.empty())
+        ps2::g_options.hd_ai_vfx = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_CHRIS_ARMOR"); !s.empty())
+        ps2::g_options.chris_royal_armor = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_METAL_HUD"); !s.empty())
+        ps2::g_options.metal_hud = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_HD_FMV"); !s.empty())
+        ps2::g_options.hd_4k_fmv = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_SPATIAL_AUDIO"); !s.empty())
+        ps2::g_options.spatial_audio = s != "0" && s != "off";
+    if (const std::string s = ps2::os::env("PS2_FRONTEND_BGM"); !s.empty())
+        ps2::g_options.frontend_menu_bgm = s != "0" && s != "off";
 #ifdef PS2_WINDOW
-    if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
+    if ((use_self_bundle || use_app_bundle) && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
+#endif
+#if defined(__APPLE__) && defined(PS2_WINDOW)
+    const bool bypass_launcher = no_launcher || has_frames_arg || has_press_arg ||
+                                 !ps2::g_options.replay_path.empty() ||
+                                 ps2::os::env("PS2_NO_LAUNCHER") == "1";
+    if (window && !bypass_launcher) {
+        ps2::launcher::Config lc;
+        if (!ps2::launcher::show_modal(lc)) {
+            return 0;
+        }
+        ps2::os::set_env("PS2_SCALE", lc.scale_4k ? "4" : "1");
+        ps2::g_options.widescreen = lc.widescreen;
+        ps2::g_options.fps_60_mode = lc.fps_60_mode;
+        ps2::g_options.true_color_24bit = lc.true_color_24bit;
+        ps2::g_options.hd_3d_smooth = lc.hd_smooth_aa;
+        ps2::g_options.hd_ui_smooth = lc.hd_smooth_aa;
+        ps2::g_options.hd_font = lc.hd_font;
+        ps2::g_options.proportional_kerning = lc.hd_font;
+        ps2::g_options.hd_ai_textures = lc.ai_characters;
+        ps2::g_options.hd_ai_environments = lc.ai_environments;
+        ps2::g_options.hd_ai_portraits = lc.ai_portraits;
+        ps2::g_options.hd_ai_vfx = lc.ai_vfx;
+        ps2::g_options.chris_royal_armor = lc.chris_royal_armor;
+        ps2::g_options.hd_4k_fmv = lc.hd_4k_fmv;
+        ps2::g_options.spatial_audio = lc.spatial_audio;
+        ps2::g_options.frontend_menu_bgm = lc.frontend_menu_bgm;
+        ps2::g_options.metal_hud = lc.metal_hud;
+        if (!fullscreen) fullscreen = lc.fullscreen;
+    }
 #endif
     std::sort(ps2::g_options.frame_capture_frames.begin(), ps2::g_options.frame_capture_frames.end());
     ps2::g_options.frame_capture_frames.erase(
@@ -853,7 +996,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[game] not a directory: %s\n", given_game_dir.c_str());
             return 1;
         }
-    } else if (use_self_bundle) {
+    } else if (use_self_bundle || use_app_bundle) {
         game_dir = ps2::os::path(ps2::g_options.quick_dir);  // the saves folder beside the packed file, else the user's data folder
     } else {
         game_dir = find_game_dir(program_location, ps2::g_options.disc_path, {});

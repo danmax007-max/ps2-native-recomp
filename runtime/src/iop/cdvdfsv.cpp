@@ -70,7 +70,20 @@ std::uint32_t stream_full() {
 
 std::uint64_t delay(std::uint32_t sectors) { return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(200); }
 
+constexpr std::uint32_t kOpFmvStartLsn = 2003311u;
+constexpr std::uint32_t kOpFmvEndLsn = 2003311u + 93840u;
+
+void update_op_fmv_read(std::uint32_t sector, std::uint32_t count) {
+    if (sector >= kOpFmvStartLsn && sector < kOpFmvEndLsn && count > 0) {
+        ps2::g_opening_fmv_reading.store(true, std::memory_order_relaxed);
+    } else if (!g_streaming && ps2::g_opening_fmv_reading.load(std::memory_order_relaxed)) {
+        ps2::g_opening_fmv_reading.store(false, std::memory_order_relaxed);
+        ps2::g_opening_fmv_active.store(false, std::memory_order_relaxed);
+    }
+}
+
 void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
+    update_op_fmv_read(sector, count);
     std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
     disc::read(sector, count, data.data());
     const std::uint32_t at = dst & (ps2::kRamSize - 1);
@@ -166,17 +179,34 @@ void install_cdvdfsv() {
             const std::uint32_t cmd = ee32(args + 12);
             if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] stream cmd %u (pos %u)\n", cmd, g_stream_pos);
             switch (cmd) {
-            case 1: g_stream_pos = sector; g_streaming = true; set_ee32(ret, 1); return true;
+            case 1:
+                g_stream_pos = sector;
+                g_streaming = true;
+                if (sector >= kOpFmvStartLsn && sector < kOpFmvEndLsn) {
+                    ps2::g_opening_fmv_reading.store(true, std::memory_order_relaxed);
+                } else {
+                    ps2::g_opening_fmv_reading.store(false, std::memory_order_relaxed);
+                    ps2::g_opening_fmv_active.store(false, std::memory_order_relaxed);
+                }
+                set_ee32(ret, 1);
+                return true;
             case 2: {
                 count = ee_sectors(dst, count);
                 const std::uint32_t pos = g_stream_pos;
                 g_stream_pos += count;
+                if (pos >= kOpFmvStartLsn && pos < kOpFmvEndLsn)
+                    ps2::g_opening_fmv_reading.store(true, std::memory_order_relaxed);
                 set_ee32(ret, count);
                 disc::ready(pos, count);
                 schedule(now() + delay(count), Job{kJobFsvRead, pos, count, dst});
                 return false;
             }
-            case 3: g_streaming = false; set_ee32(ret, 1); return true;
+            case 3:
+                g_streaming = false;
+                ps2::g_opening_fmv_reading.store(false, std::memory_order_relaxed);
+                ps2::g_opening_fmv_active.store(false, std::memory_order_relaxed);
+                set_ee32(ret, 1);
+                return true;
             case 4: case 9: g_stream_pos = sector; set_ee32(ret, 1); return true;
             case 5: g_stream_buffer = sector; g_stream_banks = count; set_ee32(ret, 1); return true;
             // sceCdStStat: how many sectors the stream buffer holds now (ps2sdk cdvdstm.c, command 6: the filled banks times the sectors

@@ -7,6 +7,7 @@
 #include "../kernel.hpp"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
+#include "gpu/hd_font.hpp"
 #endif
 
 #include "ps2/hitch.hpp"
@@ -558,6 +559,7 @@ void render_reset() {
 #ifdef PS2_GPU
     g_seen_ranges.clear();
     g_transfer_stale = false;
+    hd_font::reset();
 #endif
     init();
     std::memset(&g_state, 0, sizeof g_state);
@@ -1789,6 +1791,11 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         switch (h.type) {
         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
         case queue::kGifReset: gif::render_reset(); break;
+        case queue::kFontOp:
+#ifdef PS2_GPU
+            hd_font::apply_op(payload, h.bytes);
+#endif
+            break;
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:

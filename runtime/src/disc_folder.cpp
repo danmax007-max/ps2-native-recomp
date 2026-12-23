@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,7 +16,11 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace ps2::disc {
 
@@ -37,6 +43,7 @@ struct VirtualDisc {
     };
 
     std::vector<std::string> files;
+    std::vector<std::vector<std::uint8_t>> ram_files;
     std::vector<Span> spans;
     std::uint64_t total_sectors = 0;
     std::uint32_t layer1_sector = 0;
@@ -44,6 +51,71 @@ struct VirtualDisc {
     std::mutex lock;
     std::array<CacheSlot, kCacheSlots> cache{};
     std::uint64_t tick = 0;
+
+    void preload_ram() {
+        const std::string env = os::env("PS2_RAM_PRELOAD");
+        if (env == "0" || env == "off") return;
+        std::uint64_t mem_bytes = 0;
+#ifdef __APPLE__
+        std::size_t len = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) != 0) mem_bytes = 0;
+#endif
+        // Require at least 8 GiB physical RAM (or explicit PS2_RAM_PRELOAD=1) before preloading multi-GB disc payloads.
+        if (env != "1" && mem_bytes > 0 && mem_bytes < (8ull << 30)) return;
+        const std::uint64_t budget = (env == "1" || mem_bytes == 0) ? (8ull << 30) : (mem_bytes / 2);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ram_files.resize(files.size());
+        std::vector<std::uint64_t> sizes(files.size(), 0);
+        std::uint64_t queued_bytes = 0;
+        std::vector<std::size_t> to_load;
+        std::error_code ec;
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const std::uint64_t sz = std::filesystem::file_size(os::path(files[i]), ec);
+            if (ec || sz == 0 || queued_bytes + sz > budget) continue;
+            sizes[i] = sz;
+            queued_bytes += sz;
+            to_load.push_back(i);
+        }
+        if (to_load.empty()) return;
+
+        std::atomic<std::size_t> next_idx{0};
+        std::atomic<std::uint64_t> loaded_bytes{0};
+        std::atomic<std::size_t> loaded_count{0};
+        const unsigned threads = std::min<unsigned>(8u, std::max<unsigned>(1u, static_cast<unsigned>(to_load.size())));
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (unsigned t = 0; t < threads; ++t) {
+            workers.emplace_back([&] {
+                for (;;) {
+                    const std::size_t k = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (k >= to_load.size()) break;
+                    const std::size_t id = to_load[k];
+                    const std::uint64_t sz = sizes[id];
+                    std::FILE *fp = os::open(files[id], "rb");
+                    if (!fp) continue;
+                    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+                    std::size_t off = 0;
+                    while (off < buf.size()) {
+                        const std::size_t n = std::fread(buf.data() + off, 1, buf.size() - off, fp);
+                        if (n == 0) break;
+                        off += n;
+                    }
+                    std::fclose(fp);
+                    if (off == buf.size()) {
+                        ram_files[id] = std::move(buf);
+                        loaded_bytes.fetch_add(sz, std::memory_order_relaxed);
+                        loaded_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto &w : workers) w.join();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[disc-folder] preloaded %.2f GiB across %zu/%zu disc files into unified RAM in %.0f ms\n",
+                     static_cast<double>(loaded_bytes.load()) / (1024.0 * 1024.0 * 1024.0),
+                     loaded_count.load(), files.size(), ms);
+    }
 
     ~VirtualDisc() {
         for (CacheSlot &slot : cache) {
@@ -102,18 +174,36 @@ struct VirtualDisc {
             return pos < s.disk_offset + s.length;
         });
 
-        std::lock_guard<std::mutex> guard(lock);
+        bool need_lock = false;
+        for (auto scan = it; scan != spans.end() && scan->disk_offset < req_end; ++scan) {
+            if (scan->file_id >= ram_files.size() || ram_files[scan->file_id].empty()) {
+                need_lock = true;
+                break;
+            }
+        }
+        std::unique_lock<std::mutex> guard(lock, std::defer_lock);
+        if (need_lock) guard.lock();
+
         for (; it != spans.end() && it->disk_offset < req_end; ++it) {
             const std::uint64_t ov_start = std::max(req_start, it->disk_offset);
             const std::uint64_t ov_end = std::min(req_end, it->disk_offset + it->length);
             if (ov_end <= ov_start) continue;
 
-            std::FILE *fp = acquire_file(it->file_id);
-            if (!fp) continue;
-
             const std::uint64_t file_pos = it->file_offset + (ov_start - it->disk_offset);
             const std::size_t chunk_len = static_cast<std::size_t>(ov_end - ov_start);
             std::uint8_t *chunk_dst = dst + (ov_start - req_start);
+
+            if (it->file_id < ram_files.size() && !ram_files[it->file_id].empty()) {
+                const auto &buf = ram_files[it->file_id];
+                if (file_pos < buf.size()) {
+                    const std::size_t avail = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_len, buf.size() - file_pos));
+                    std::memcpy(chunk_dst, buf.data() + file_pos, avail);
+                }
+                continue;
+            }
+
+            std::FILE *fp = acquire_file(it->file_id);
+            if (!fp) continue;
 
 #if defined(_WIN32)
             if (_fseeki64(fp, static_cast<long long>(file_pos), SEEK_SET) != 0) continue;
@@ -221,6 +311,7 @@ bool open_folder(const std::string &path) {
     const std::uint64_t total_bytes = vdisc->total_sectors * kSector;
     std::fprintf(stderr, "[disc-folder] mounted extracted disc directory %s (%zu extracted files, %llu virtual sectors)\n",
                  base_dir.string().c_str(), extracted_files, static_cast<unsigned long long>(vdisc->total_sectors));
+    vdisc->preload_ram();
 
     return open(path, total_bytes, [vdisc](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
         return vdisc->read_bytes(offset, out, bytes);

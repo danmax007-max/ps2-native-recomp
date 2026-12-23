@@ -237,17 +237,130 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
     return sum / f32(n.x * n.y);
 }
 
+// High-quality FXAA 3.11 edge-directed post-process anti-aliasing running prior to hd_font CoreText compositing.
+fn fxaa311(uv: vec2<f32>, rcp: vec2<f32>, rgbM: vec3<f32>) -> vec3<f32> {
+    let lumaM = luma(rgbM);
+    let lumaN = luma(scene(uv + vec2<f32>(0.0, -rcp.y)));
+    let lumaS = luma(scene(uv + vec2<f32>(0.0, rcp.y)));
+    let lumaW = luma(scene(uv + vec2<f32>(-rcp.x, 0.0)));
+    let lumaE = luma(scene(uv + vec2<f32>(rcp.x, 0.0)));
+    let rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    let rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    let range = rangeMax - rangeMin;
+    if (range < max(0.0312, rangeMax * 0.0833)) {
+        return rgbM;
+    }
+
+    let lumaNW = luma(scene(uv + vec2<f32>(-rcp.x, -rcp.y)));
+    let lumaNE = luma(scene(uv + vec2<f32>(rcp.x, -rcp.y)));
+    let lumaSW = luma(scene(uv + vec2<f32>(-rcp.x, rcp.y)));
+    let lumaSE = luma(scene(uv + vec2<f32>(rcp.x, rcp.y)));
+
+    let lumaNS = lumaN + lumaS;
+    let lumaWE = lumaW + lumaE;
+    let subpixRcpRange = 1.0 / range;
+    let subpixNSWE = lumaNS + lumaWE;
+    let edgeHorz1 = (-2.0 * lumaM) + lumaNS;
+    let edgeVert1 = (-2.0 * lumaM) + lumaWE;
+    let lumaNESE = lumaNE + lumaSE;
+    let lumaNWNE = lumaNW + lumaNE;
+    let edgeHorz2 = (-2.0 * lumaE) + lumaNESE;
+    let edgeVert2 = (-2.0 * lumaN) + lumaNWNE;
+    let lumaNWSW = lumaNW + lumaSW;
+    let lumaSWSE = lumaSW + lumaSE;
+    let edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);
+    let edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);
+    let edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;
+    let edgeVert3 = (-2.0 * lumaS) + lumaSWSE;
+    let edgeHorz = abs(edgeHorz3) + edgeHorz4;
+    let edgeVert = abs(edgeVert3) + edgeVert4;
+
+    let subpixNWSWNESE = lumaNWSW + lumaNESE;
+    let horzSpan = edgeHorz >= edgeVert;
+    let subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;
+    var lengthSign = select(rcp.x, rcp.y, horzSpan);
+    let luma1 = select(lumaW, lumaN, horzSpan);
+    let luma2 = select(lumaE, lumaS, horzSpan);
+    let subpixB = (subpixA * (1.0 / 12.0)) - lumaM;
+    let gradientN = luma1 - lumaM;
+    let gradientS = luma2 - lumaM;
+    var lumaNN = luma1 + lumaM;
+    let lumaSS = luma2 + lumaM;
+    let pairN = abs(gradientN) >= abs(gradientS);
+    var gradient = max(abs(gradientN), abs(gradientS));
+    if (pairN) {
+        lengthSign = -lengthSign;
+    } else {
+        lumaNN = lumaSS;
+    }
+    let subpixC = clamp(abs(subpixB) * subpixRcpRange, 0.0, 1.0);
+    let subpixD = ((-2.0 * subpixC) + 3.0) * (subpixC * subpixC);
+    let subpixF = subpixD * subpixD * 0.75;
+
+    var posB = uv;
+    let offNP = select(vec2<f32>(0.0, rcp.y), vec2<f32>(rcp.x, 0.0), horzSpan);
+    if (!horzSpan) {
+        posB.x = posB.x + lengthSign * 0.5;
+    } else {
+        posB.y = posB.y + lengthSign * 0.5;
+    }
+
+    var posN = posB - offNP;
+    var posP = posB + offNP;
+    let lumaNN_half = lumaNN * 0.5;
+    let gradientScaled = gradient * 0.25;
+    var lumaEndN = luma(scene(posN)) - lumaNN_half;
+    var lumaEndP = luma(scene(posP)) - lumaNN_half;
+    var doneN = abs(lumaEndN) >= gradientScaled;
+    var doneP = abs(lumaEndP) >= gradientScaled;
+    if (!doneN) { posN = posN - offNP * 1.5; }
+    if (!doneP) { posP = posP + offNP * 1.5; }
+    for (var i = 0; i < 6; i = i + 1) {
+        if (doneN && doneP) { break; }
+        let step_mul = select(2.0, 4.0, i >= 4);
+        if (!doneN) { lumaEndN = luma(scene(posN)) - lumaNN_half; }
+        if (!doneP) { lumaEndP = luma(scene(posP)) - lumaNN_half; }
+        doneN = abs(lumaEndN) >= gradientScaled;
+        doneP = abs(lumaEndP) >= gradientScaled;
+        if (!doneN) { posN = posN - offNP * step_mul; }
+        if (!doneP) { posP = posP + offNP * step_mul; }
+    }
+
+    let dstN = select(uv.y - posN.y, uv.x - posN.x, horzSpan);
+    let dstP = select(posP.y - uv.y, posP.x - uv.x, horzSpan);
+    let goodSpanN = (lumaEndN < 0.0) != ((lumaM - lumaNN_half) < 0.0);
+    let goodSpanP = (lumaEndP < 0.0) != ((lumaM - lumaNN_half) < 0.0);
+    let spanLength = max(dstP + dstN, 1e-6);
+    let dst = min(dstN, dstP);
+    let goodSpan = select(goodSpanP, goodSpanN, dstN < dstP);
+    let pixelOffset = (-dst / spanLength) + 0.5;
+    let pixelOffsetGood = select(0.0, pixelOffset, goodSpan);
+    let finalOffset = max(pixelOffsetGood, subpixF);
+    var posM = uv;
+    if (!horzSpan) {
+        posM.x = posM.x + finalOffset * lengthSign;
+    } else {
+        posM.y = posM.y + finalOffset * lengthSign;
+    }
+    if (finalOffset <= 0.0) { return rgbM; }
+    return rgbM + (scene(posM) - scene(uv));
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
+    let fxaa_on = (blit.options & 8u) != 0u;
     if (blit.width > blit.out_width + blit.out_width / 16u || blit.height > blit.out_height + blit.out_height / 16u) {
-        return vec4<f32>(clamp(reduced_scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-    }
-    if ((blit.options & 4u) != 0u) {
-        c = sharp_scene(in.uv, (blit.options & 1u) != 0u);
+        c = reduced_scene(in.uv);
+    } else if ((blit.options & 4u) != 0u) {
+        c = sharp_scene(in.uv, !fxaa_on && (blit.options & 1u) != 0u);
     } else {
         c = scene(in.uv);
-        if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+        if (!fxaa_on && (blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+    }
+    if (fxaa_on) {
+        let fxaa_step = 1.0 / vec2<f32>(f32(max(min(blit.width, blit.out_width), 1u)), f32(max(min(blit.height, blit.out_height), 1u)));
+        c = fxaa311(in.uv, fxaa_step, c);
     }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

@@ -75,3 +75,8 @@ __pycache__/
 
 # Games packed into one file (scripts/extract_disc.py bundle).
 /dist/
+
+# HD texture packs, manual backups and runtime lock files never go into this repo.
+*.pack
+*.bak
+*.lock
